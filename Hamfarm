@@ -1,0 +1,1037 @@
+--[[
+	Bayside Job Bot v8 (รวม ATM ฝากเงิน + เมนูเลือก order)
+
+	ใหม่ใน v8:
+	  - เลือก order จาก Dropdown (combo / burger / drink / family)
+	  - รวมระบบ ATM: ฝากตามจำนวน / ฝากทั้งหมด / วาปไป ATM / ออโต้ฝากเมื่อเงินถึงยอดที่ตั้ง
+	  - จัด UI ใหม่เป็นแท็บ: ออโต้งาน | ธนาคาร | แมนนวล | ตั้งค่า
+	  - ปรับความเร็วต่าง ๆ ผ่าน Slider ได้ในแท็บตั้งค่า
+
+	ลำดับ 1 รอบ:
+	  1) มี order ในกระเป๋า -> ไปส่งเลย / ไม่มี -> วาปไป beacon -> ส่ง order
+	  2) รอ tool "Wacdonlas Order" เข้ากระเป๋า
+	  3) วาปไปจุดส่ง (XXBaysideMarkers)
+	  4) ยิง ProximityPrompt จนถูกใช้
+	  5) (ถ้าเปิด) ออโต้ฝากเงิน -> ลุก -> นั่ง -> วนรอบใหม่
+
+	หมายเหตุ: ยังไม่ได้ทดสอบรันใน Roblox จริง
+]]
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Workspace = game:GetService("Workspace")
+local player = Players.LocalPlayer
+
+local WindUI = loadstring(game:HttpGet("https://raw.githubusercontent.com/Footagesus/WindUI/main/dist/main.lua"))()
+
+local genv = (typeof(getgenv) == "function" and getgenv()) or _G
+if genv.__BaysideJobUI and genv.__BaysideJobUI.Destroy then pcall(genv.__BaysideJobUI.Destroy) end
+
+-- ============================ ตั้งค่า ============================
+local CFG = {
+	-- การวาป
+	YOffset = 0.0,
+	WarpWait = 0.03,
+	ArriveWait = 0.02,
+	RetryWait = 0.05,
+	WarpTries = 0,
+	Tolerance = 8,
+	NotifyEvery = 50,
+	KeepRotation = true,
+	SitWhileWarp = true,
+
+	-- จังหวะลุก/นั่ง
+	StandDelay = 0.0,
+	SitDelay = 0.0,
+	StandBeforeSit = 0.03,
+	AfterDoneDelay = 0.05,
+	ClearSeat = true,
+
+	-- งาน Bayside
+	OrderKey = "combo",
+	OrderToolName = "Wacdonlas Order",
+	OrderToolWait = 1.0,
+	FallbackToken = "9d7cf522-55be-46f8-b1c2-798f8fe7d42e",
+	BeaconPath = { "Map", "Tiles", "BaysideTile", "Wacdonlas", "WacdonlasBeacon" },
+	MarkersFolder = "XXBaysideMarkers",
+	DeliveryPath = { "Camera", "XXJobTarget_delivery" },
+	BeaconPos = nil,
+
+	-- ยิง ProximityPrompt
+	PromptInterval = 0.2,
+	MaxPromptSeconds = 10,
+	WaitPromptSeconds = 3,
+	UseInputHold = true,
+	LeashDistance = 20,
+
+	-- จังหวะรอบ
+	BeforeOrderDelay = 0.15,
+	AfterOrderDelay = 0.15,
+	WaitTargetSeconds = 5,
+	RoundDelay = 0.4,
+
+	-- ธนาคาร / ATM
+	ATM_POS = Vector3.new(-226.06, 254.81, 484.23),
+	AutoDeposit = false,
+	AutoDepositMin = 5000,   -- เงินในตัวถึงเท่านี้ค่อยฝากอัตโนมัติ
+}
+
+local BOT = {
+	Running = false, State = "ว่าง",
+	Loops = 0, Orders = 0, Presses = 0, Deposits = 0,
+	LastResult = "-", MarkerName = "-", PromptInfo = "-",
+	OrderKey = "combo", HasOrder = false,
+}
+
+local isSitting = false
+local sitConnection = nil
+local runId, busy = 0, false
+
+-- ============================ ฟังก์ชันพื้นฐาน ============================
+local function notify(msg, title)
+	print("[BayJob] " .. msg)
+	pcall(function() WindUI:Notify({ Title = title or "Bayside Job", Content = msg, Duration = 3 }) end)
+end
+
+local function root()
+	local c = player.Character
+	return c and c:FindFirstChild("HumanoidRootPart")
+end
+
+local function live(myId) return myId == nil or runId == myId end
+local function botLive(myId) return BOT.Running and live(myId) end
+
+local function isAlive()
+	local c = player.Character
+	local h = c and c:FindFirstChildOfClass("Humanoid")
+	return h ~= nil and h.Health > 0
+end
+
+local function fmtMoney(n)
+	local s = tostring(math.floor(n or 0))
+	while true do
+		local k
+		s, k = s:gsub("^(-?%d+)(%d%d%d)", "%1,%2")
+		if k == 0 then break end
+	end
+	return "$" .. s
+end
+
+-- ============================ เช็ค order ในกระเป๋า ============================
+local function findOrderTool()
+	local name = CFG.OrderToolName
+	local bp = player:FindFirstChildOfClass("Backpack")
+	if bp then
+		local t = bp:FindFirstChild(name)
+		if t then return t end
+	end
+	local c = player.Character
+	if c then
+		local t = c:FindFirstChild(name)
+		if t then return t end
+		for _, ch in ipairs(c:GetChildren()) do
+			if ch:IsA("Tool") and string.find(string.lower(ch.Name), "order", 1, true) then
+				return ch
+			end
+		end
+	end
+	return nil
+end
+
+local function hasOrderTool()
+	local t = findOrderTool()
+	BOT.HasOrder = t ~= nil
+	return t ~= nil
+end
+
+local function waitOrderTool(myId, seconds)
+	local t0 = os.clock()
+	repeat
+		if hasOrderTool() then return true end
+		task.wait(0.05)
+	until not live(myId) or (myId and not botLive(myId)) or os.clock() - t0 >= (seconds or CFG.OrderToolWait)
+	return hasOrderTool()
+end
+
+-- ============================ นั่ง / ลุก / วาป ============================
+local function setSitState(state)
+	local character = player.Character
+	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+	if humanoid then
+		humanoid.Sit = state
+		if state then
+			humanoid:ChangeState(Enum.HumanoidStateType.Seated)
+		end
+	end
+end
+
+local function startSitLoop()
+	if sitConnection then return end
+	sitConnection = RunService.Heartbeat:Connect(function()
+		if isSitting then setSitState(true) end
+	end)
+end
+
+local function sitNow()
+	isSitting = true
+	startSitLoop()
+	setSitState(true)
+end
+
+local function standNow()
+	isSitting = false
+	setSitState(false)
+end
+
+local function standFast()
+	standNow()
+	if CFG.StandDelay > 0 then task.wait(CFG.StandDelay) end
+end
+
+local function exitRealSeat()
+	if not CFG.ClearSeat then return false end
+	local c = player.Character
+	local h = c and c:FindFirstChildOfClass("Humanoid")
+	if not (h and h.SeatPart) then return false end
+	h.Sit = false
+	pcall(function() h:ChangeState(Enum.HumanoidStateType.GettingUp) end)
+	return true
+end
+
+local function reSit()
+	standNow()
+	if CFG.StandBeforeSit > 0 then task.wait(CFG.StandBeforeSit) end
+	sitNow()
+	if CFG.SitDelay > 0 then task.wait(CFG.SitDelay) end
+end
+
+local function killSitLoop()
+	isSitting = false
+	if sitConnection then
+		sitConnection:Disconnect()
+		sitConnection = nil
+	end
+	setSitState(false)
+end
+
+local function restoreChar()
+	local c = player.Character
+	local h = c and c:FindFirstChildOfClass("Humanoid")
+	if h then pcall(function() h.PlatformStand = false; h.AutoRotate = true end) end
+end
+
+local function warpTo(pos)
+	if not pos then return false end
+	local character = player.Character or player.CharacterAdded:Wait()
+	local r = character:FindFirstChild("HumanoidRootPart")
+	if not r then return false end
+	exitRealSeat()
+	local rot = CFG.KeepRotation and r.CFrame.Rotation or CFrame.new().Rotation
+	r.CFrame = CFrame.new(pos + Vector3.new(0, CFG.YOffset, 0)) * rot
+	if CFG.SitWhileWarp then setSitState(true) end
+	r.AssemblyLinearVelocity = Vector3.zero
+	r.AssemblyAngularVelocity = Vector3.zero
+	return true
+end
+
+local function goTo(pos, label, myId)
+	if not pos then return false end
+	if CFG.SitWhileWarp then reSit() end
+	local target = pos + Vector3.new(0, CFG.YOffset, 0)
+	local tries = 0
+	while live(myId) do
+		if myId and not botLive(myId) then return false end
+		if not isAlive() then
+			BOT.State = "รอเกิดใหม่..."
+			task.wait(1)
+		else
+			local r = root()
+			if r and (r.Position - target).Magnitude <= CFG.Tolerance then
+				task.wait(CFG.ArriveWait)
+				return true
+			end
+			tries = tries + 1
+			BOT.State = ("วาปไป %s (ครั้งที่ %d)"):format(label, tries)
+			warpTo(pos)
+			task.wait(CFG.WarpWait)
+			local rr = root()
+			if rr and (rr.Position - target).Magnitude <= CFG.Tolerance then
+				task.wait(CFG.ArriveWait)
+				return true
+			end
+			if CFG.WarpTries > 0 and tries >= CFG.WarpTries then break end
+			if tries % math.max(1, CFG.NotifyEvery) == 0 then
+				notify("วาปไป " .. label .. " ยังไม่ถึง ลองต่อ (" .. tries .. " ครั้ง)")
+			end
+			task.wait(CFG.RetryWait)
+		end
+	end
+	return false
+end
+
+-- ============================ Remote / token ============================
+local XXSpin = ReplicatedStorage:WaitForChild("XXSpin", 15)
+local JobAction = XXSpin and XXSpin:WaitForChild("BaysideJobAction", 10)
+local BankAction = XXSpin and XXSpin:FindFirstChild("BankAction")
+
+local XXNet = nil
+if XXSpin then
+	local m = XXSpin:FindFirstChild("XXNet")
+	if m then
+		local ok, r = pcall(require, m)
+		if ok then XXNet = r end
+	end
+end
+
+if not JobAction then warn("[BayJob] ไม่พบ ReplicatedStorage.XXSpin.BaysideJobAction") end
+if not BankAction then warn("[BayJob] ไม่พบ ReplicatedStorage.XXSpin.BankAction (ระบบฝากเงินจะใช้ไม่ได้)") end
+
+local function token()
+	if XXNet and typeof(XXNet.token) == "function" then
+		local ok, t = pcall(XXNet.token)
+		if ok and type(t) == "string" and #t > 0 then return t end
+	end
+	return CFG.FallbackToken
+end
+
+-- ============================ ธนาคาร / ATM ============================
+local function getCash()
+	local v = tonumber(player:GetAttribute("Cash"))
+	if v == nil then v = tonumber(player:GetAttribute("Money")) end
+	return math.floor(v or 0)
+end
+
+local function getBank()
+	return math.floor(tonumber(player:GetAttribute("Bank")) or 0)
+end
+
+local function tpToATM()
+	local hrp = root()
+	if not hrp then return false end
+	if Workspace.StreamingEnabled then
+		pcall(function() Workspace:RequestStreamAroundAsync(CFG.ATM_POS, 1.5) end)
+		task.wait(0.2)
+	end
+	exitRealSeat()
+	hrp.CFrame = CFrame.new(CFG.ATM_POS + Vector3.new(0, 3, 0))
+	hrp.AssemblyLinearVelocity = Vector3.zero
+	hrp.AssemblyAngularVelocity = Vector3.zero
+	return true
+end
+
+-- ฝากเงิน: คืนค่า (สำเร็จไหม, ข้อความ/ผลลัพธ์)
+local function depositCash(amount)
+	if not BankAction then
+		return false, "ไม่พบระบบธนาคาร (BankAction)"
+	end
+	local cash = getCash()
+	local amt = math.min(math.floor(amount or cash), cash)
+	if amt <= 0 then
+		return false, "ไม่มีเงินในตัวให้ฝาก"
+	end
+	local ok, res = pcall(function()
+		return BankAction:InvokeServer(token(), "deposit", amt)
+	end)
+	if ok and res ~= false then
+		BOT.Deposits = BOT.Deposits + 1
+		return true, amt
+	end
+	return false, ok and "เซิร์ฟเวอร์ปฏิเสธ" or tostring(res)
+end
+
+local function autoDepositCheck()
+	if not CFG.AutoDeposit then return end
+	local cash = getCash()
+	if cash >= CFG.AutoDepositMin then
+		local ok, r = depositCash(cash)
+		if ok then notify("ออโต้ฝาก " .. fmtMoney(r) .. " สำเร็จ", "ATM") end
+	end
+end
+
+-- ============================ ค้นหา beacon / marker ============================
+local function followPath(names, timeout)
+	local t0 = os.clock()
+	local cur = Workspace
+	for _, n in ipairs(names) do
+		local c = cur:FindFirstChild(n)
+		while not c and os.clock() - t0 < (timeout or 0) do
+			task.wait(0.2)
+			c = cur:FindFirstChild(n)
+		end
+		if not c then return nil end
+		cur = c
+	end
+	return cur
+end
+
+local function deepFind(parent, name, depth)
+	if not parent or depth < 0 then return nil end
+	local direct = parent:FindFirstChild(name)
+	if direct then return direct end
+	for _, c in ipairs(parent:GetChildren()) do
+		local r = deepFind(c, name, depth - 1)
+		if r then return r end
+	end
+	return nil
+end
+
+local function findPrompt(inst, depth)
+	if not inst then return nil end
+	depth = depth or 4
+	if inst:IsA("ProximityPrompt") then return inst end
+	for _, c in ipairs(inst:GetChildren()) do
+		if c:IsA("ProximityPrompt") then return c end
+	end
+	if depth <= 0 then return nil end
+	for _, c in ipairs(inst:GetChildren()) do
+		local r = findPrompt(c, depth - 1)
+		if r then return r end
+	end
+	return nil
+end
+
+local function pivotOf(inst)
+	if not inst then return nil end
+	if inst:IsA("BasePart") then return inst.Position end
+	local ok, pivot = pcall(function() return inst:GetPivot() end)
+	if ok and pivot then return pivot.Position end
+	return nil
+end
+
+local beaconCache = nil
+local function beaconPos()
+	if not (beaconCache and beaconCache.Parent) then
+		beaconCache = followPath(CFG.BeaconPath, 0) or deepFind(Workspace, "WacdonlasBeacon", 6)
+	end
+	local p = pivotOf(beaconCache)
+	if p then return p end
+	return CFG.BeaconPos
+end
+
+local function markerTarget()
+	local folder = Workspace:FindFirstChild(CFG.MarkersFolder)
+	if not folder then return nil end
+
+	local best
+	for _, c in ipairs(folder:GetChildren()) do
+		local hrp = deepFind(c, "HumanoidRootPart", 3)
+		local prompt = findPrompt(c, 4)
+		if hrp and prompt then
+			local action = tostring(prompt.ActionText or "")
+			local score = action:lower():find("deliver") and 2 or 1
+			if not best or score > best.score then
+				best = {
+					pos = hrp.Position, prompt = prompt, marker = c,
+					name = c.Name, score = score,
+					info = ("Action: %s | Object: %s"):format(
+						tostring(prompt.ActionText or "-"), tostring(prompt.ObjectText or "-")),
+				}
+			end
+		end
+	end
+	if best then return best end
+
+	for _, c in ipairs(folder:GetChildren()) do
+		local hrp = deepFind(c, "HumanoidRootPart", 3)
+		if hrp then
+			return { pos = hrp.Position, prompt = nil, marker = c, name = c.Name, info = "รอ prompt" }
+		end
+	end
+	return nil
+end
+
+local function fallbackDeliveryPos()
+	local t = followPath(CFG.DeliveryPath, 0)
+	if not t then
+		local cam = Workspace:FindFirstChild("Camera")
+		if cam then t = deepFind(cam, "XXJobTarget_delivery", 3) end
+	end
+	return pivotOf(t)
+end
+
+-- ============================ ยิง ProximityPrompt ============================
+local function firePrompt(prompt)
+	if not prompt then return false end
+	if typeof(fireproximityprompt) == "function" then
+		local ok = pcall(fireproximityprompt, prompt, 0)
+		if ok then return true end
+	end
+	if CFG.UseInputHold then
+		local hold = math.max(tonumber(prompt.HoldDuration) or 0, 0.05)
+		local ok = pcall(function()
+			prompt:InputHoldBegin()
+			task.wait(hold)
+			prompt:InputHoldEnd()
+		end)
+		if ok then return true end
+	end
+	return false
+end
+
+-- ============================ ตรวจว่างานเสร็จหรือยัง ============================
+local WATCH_ATTRS = {
+	"CurrentJob", "JobOrder", "JobState", "JobProgress", "JobTarget",
+	"OrderItem", "DutyJob", "JobType",
+}
+
+local function snap()
+	local t = {}
+	for _, k in ipairs({ "Cash", "Money" }) do
+		t[k] = tonumber(player:GetAttribute(k))
+	end
+	for _, k in ipairs(WATCH_ATTRS) do
+		local v = player:GetAttribute(k)
+		if typeof(v) == "Instance" then v = v.Name end
+		if typeof(v) == "CFrame" or typeof(v) == "Vector3" then v = tostring(v) end
+		t[k] = v
+	end
+	return t
+end
+
+local function attrChanged(before, now)
+	for _, k in ipairs({ "Cash", "Money" }) do
+		if before[k] and now[k] and now[k] > before[k] then return true, "เงินขึ้น" end
+	end
+	for _, k in ipairs(WATCH_ATTRS) do
+		if before[k] ~= nil and now[k] ~= before[k] then
+			return true, k .. " เปลี่ยน"
+		end
+	end
+	return false
+end
+
+local function firePromptUntilDone(myId, tgt)
+	local before = snap()
+	local triggered = false
+	local conn, connPrompt
+	local hadTool = hasOrderTool()
+
+	local function watch(p)
+		if p == connPrompt then return end
+		if conn then conn:Disconnect(); conn = nil end
+		connPrompt = p
+		if p then
+			local ok, c = pcall(function() return p.Triggered:Connect(function() triggered = true end) end)
+			if ok then conn = c end
+		end
+	end
+
+	watch(tgt.prompt)
+	local t0 = os.clock()
+	BOT.State = "ยิง prompt ส่งงาน..."
+	local result, why = "timeout", nil
+
+	while live(myId) and (myId == nil or botLive(myId)) do
+		if os.clock() - t0 > CFG.MaxPromptSeconds then
+			result = "timeout"
+			break
+		end
+		if triggered then result, why = "done", "prompt ถูกใช้"; break end
+
+		local r = root()
+		if r and (r.Position - tgt.pos).Magnitude > CFG.LeashDistance then
+			warpTo(tgt.pos)
+			task.wait(CFG.WarpWait)
+		end
+
+		if not tgt.prompt or tgt.prompt.Parent == nil then
+			local fresh = markerTarget()
+			if fresh and fresh.prompt then
+				tgt = fresh
+				watch(tgt.prompt)
+				local rr = root()
+				if rr and (rr.Position - tgt.pos).Magnitude > CFG.Tolerance then
+					warpTo(tgt.pos)
+					task.wait(CFG.WarpWait)
+				end
+			else
+				result, why = "done", "prompt หาย"
+				break
+			end
+		end
+
+		if firePrompt(tgt.prompt) then
+			BOT.Presses = BOT.Presses + 1
+		end
+		task.wait(CFG.PromptInterval)
+
+		if triggered then result, why = "done", "prompt ถูกใช้"; break end
+		if tgt.marker and tgt.marker.Parent == nil then result, why = "done", "marker หาย"; break end
+		local ch, cwhy = attrChanged(before, snap())
+		if ch then result, why = "done", cwhy; break end
+		if hadTool and not hasOrderTool() then result, why = "done", "order ในกระเป๋าหาย"; break end
+	end
+
+	if conn then conn:Disconnect() end
+	return result, why
+end
+
+-- ============================ ส่ง order ============================
+local function placeOrder(myId)
+	task.wait(CFG.BeforeOrderDelay)
+	if myId and not botLive(myId) then return false, "stop" end
+
+	local key = CFG.OrderKey
+	local okCall, res = pcall(function()
+		return JobAction:InvokeServer(token(), "order", key)
+	end)
+	BOT.LastResult = okCall and tostring(res) or ("error: " .. tostring(res))
+
+	if okCall and res ~= false then
+		BOT.OrderKey = key
+		BOT.Orders = BOT.Orders + 1
+		notify(("ส่ง order '%s' แล้ว (%s)"):format(key, BOT.LastResult))
+		task.wait(CFG.AfterOrderDelay)
+		return true
+	end
+
+	notify(("order '%s' ไม่ผ่าน (%s)"):format(key, BOT.LastResult))
+	return false, "order ถูกปฏิเสธ"
+end
+
+-- ============================ 1 รอบงาน ============================
+local function jobRound(myId)
+	if not JobAction then return "noremote" end
+
+	local haveOrder = hasOrderTool()
+	if haveOrder then
+		BOT.State = "มี order ในกระเป๋าแล้ว → ไปส่งเลย"
+	else
+		local bpos = beaconPos()
+		if not bpos then
+			BOT.State = "หา beacon ไม่เจอ"
+			return "nobeacon"
+		end
+		if not goTo(bpos, "WacdonlasBeacon", myId) then return "warpfail" end
+		standFast()
+
+		local ok, why = placeOrder(myId)
+		if not ok then
+			BOT.State = tostring(why)
+			return "orderfail"
+		end
+
+		if not waitOrderTool(myId, CFG.OrderToolWait) then
+			BOT.State = "order ส่งแล้ว แต่ยังไม่เห็น tool ในกระเป๋า (ไปจุดส่งต่อ)"
+		end
+	end
+
+	local t0, tgt = os.clock(), markerTarget()
+	while live(myId) and (myId == nil or botLive(myId)) and os.clock() - t0 < CFG.WaitTargetSeconds do
+		if tgt then break end
+		task.wait(0.1)
+		tgt = markerTarget()
+	end
+
+	local targetPos = tgt and tgt.pos or fallbackDeliveryPos()
+	if not targetPos then
+		BOT.State = "ไม่พบจุดส่ง (XXBaysideMarkers / XXJobTarget_delivery)"
+		return "notarget"
+	end
+	BOT.MarkerName = tgt and tgt.name or "XXJobTarget_delivery"
+	BOT.PromptInfo = tgt and tgt.info or "-"
+
+	if not goTo(targetPos, "จุดส่ง " .. BOT.MarkerName, myId) then return "warpfail" end
+	standFast()
+
+	local res, reason
+	local pw0 = os.clock()
+	while live(myId) and (myId == nil or botLive(myId))
+		and (not tgt or not tgt.prompt) and os.clock() - pw0 < CFG.WaitPromptSeconds do
+		task.wait(0.1)
+		local fresh = markerTarget()
+		if fresh then tgt = fresh end
+	end
+	if tgt and tgt.prompt then
+		res, reason = firePromptUntilDone(myId, tgt)
+	else
+		BOT.State = "ไม่พบ ProximityPrompt ที่จุดส่ง"
+		res, reason = "noprompt", nil
+	end
+	BOT.State = ("จบรอบ (%s%s)"):format(res or "?", reason and (" - " .. reason) or "")
+	BOT.HasOrder = hasOrderTool()
+
+	standFast()
+	if CFG.AfterDoneDelay > 0 then task.wait(CFG.AfterDoneDelay) end
+
+	-- ออโต้ฝากเงิน (ถ้าเปิดไว้)
+	autoDepositCheck()
+
+	if CFG.SitWhileWarp then reSit() end
+	return res or "timeout"
+end
+
+local function botMain(myId)
+	sitNow()
+	while botLive(myId) do
+		if not isAlive() then
+			BOT.State = "รอเกิดใหม่..."
+			task.wait(1)
+		else
+			BOT.Loops = BOT.Loops + 1
+			local r = jobRound(myId)
+			if r == "stop" then break end
+			if r == "noremote" then
+				task.wait(2)
+			else
+				task.wait(CFG.RoundDelay)
+			end
+		end
+	end
+end
+
+-- ============================ ตัวคุมงาน ============================
+local autoToggle
+
+local function runAsync(fn, persistent)
+	runId = runId + 1
+	local myId = runId
+	task.spawn(function()
+		local t0 = os.clock()
+		while busy and os.clock() - t0 < 5 do task.wait(0.1) end
+		if myId ~= runId then return end
+		busy = true
+		while true do
+			local ok, err = pcall(fn, myId)
+			if myId ~= runId then break end
+			if not ok then
+				warn("[BayJob] error: " .. tostring(err))
+				notify("error: " .. tostring(err))
+			end
+			if not (persistent and BOT.Running) then break end
+			BOT.State = "รีสตาร์ทงานอัตโนมัติ..."
+			task.wait(2)
+			if myId ~= runId or not BOT.Running then break end
+			sitNow()
+		end
+		busy = false
+		if myId == runId then
+			BOT.Running = false
+			BOT.State = "ว่าง"
+			if autoToggle then pcall(function() autoToggle:Set(false) end) end
+			restoreChar()
+		end
+	end)
+end
+
+local function runOnce(fn)
+	runId = runId + 1
+	local myId = runId
+	task.spawn(function()
+		local t0 = os.clock()
+		while busy and os.clock() - t0 < 5 do task.wait(0.1) end
+		if myId ~= runId then return end
+		busy = true
+		local ok, err = pcall(fn, myId)
+		if not ok then notify("error: " .. tostring(err)) end
+		busy = false
+	end)
+end
+
+local function startBot()
+	if BOT.Running then return end
+	BOT.Running = true
+	BOT.Loops = 0
+	runAsync(botMain, true)
+end
+
+local function stopBot()
+	BOT.Running = false
+	BOT.State = "ว่าง"
+	runId = runId + 1
+	task.spawn(function()
+		local t0 = os.clock()
+		while busy and os.clock() - t0 < 4 do task.wait(0.1) end
+		standNow()
+		restoreChar()
+	end)
+end
+
+-- ============================ UI ============================
+local Window = WindUI:CreateWindow({
+	Title = "Bayside Job Bot v8",
+	Icon = "briefcase",
+	Author = "ออโต้ส่งงาน + ATM ฝากเงิน",
+	Folder = "BaysideJobUI",
+	Size = UDim2.fromOffset(600, 480),
+	Theme = "Dark",
+})
+
+-- หัวข้อย่อยในแท็บ (ถ้า WindUI เวอร์ชันนี้ไม่มี Section ก็ข้ามไปเฉย ๆ)
+local function section(tab, title)
+	pcall(function() tab:Section({ Title = title }) end)
+end
+
+local function normalize(v)
+	if type(v) == "table" then v = v.Title or v.Name or v.Value or v[1] end
+	return tostring(v)
+end
+
+local TabMain = Window:Tab({ Title = "ออโต้งาน", Icon = "briefcase" })
+local TabBank = Window:Tab({ Title = "ธนาคาร", Icon = "landmark" })
+local TabMan = Window:Tab({ Title = "แมนนวล", Icon = "wrench" })
+local TabSet = Window:Tab({ Title = "ตั้งค่า", Icon = "settings" })
+
+-- ---------- แท็บ ออโต้งาน ----------
+section(TabMain, "สถานะ")
+local statusPara = TabMain:Paragraph({ Title = "สถานะการทำงาน", Desc = "กำลังโหลด..." })
+
+section(TabMain, "เลือกเมนู order")
+local ORDER_KEYS = { "combo", "burger", "drink", "family" }
+local orderDropdown
+
+local function setOrder(key)
+	key = tostring(key)
+	CFG.OrderKey = key
+	BOT.OrderKey = key
+	notify("จะส่ง order '" .. key .. "'")
+end
+
+orderDropdown = TabMain:Dropdown({
+	Title = "order ที่จะส่ง",
+	Desc = "เลือกเมนูที่ต้องการให้บอทสั่ง",
+	Values = ORDER_KEYS,
+	Value = CFG.OrderKey,
+	Callback = function(v) setOrder(normalize(v)) end,
+})
+
+section(TabMain, "เปิด / ปิดบอท")
+autoToggle = TabMain:Toggle({
+	Title = "เปิดออโต้งาน (วนไม่หยุด)",
+	Desc = "มี order ในกระเป๋า → ไปส่งเลย | ไม่มี → beacon → order → จุดส่ง",
+	Value = false,
+	Callback = function(s) if s then startBot() else stopBot() end end,
+})
+
+-- ---------- แท็บ ธนาคาร ----------
+section(TabBank, "ยอดเงิน")
+local moneyPara = TabBank:Paragraph({ Title = "ยอดเงินของคุณ", Desc = "กำลังโหลด..." })
+
+section(TabBank, "ฝากเงินด้วยตัวเอง")
+local inputAmount = 0
+TabBank:Input({
+	Title = "จำนวนเงินที่ต้องการฝาก",
+	Placeholder = "กรอกตัวเลข (เช่น 1000)",
+	Callback = function(v) inputAmount = math.max(0, math.floor(tonumber(v) or 0)) end,
+})
+TabBank:Button({
+	Title = "ฝากตามจำนวนที่กรอก",
+	Callback = function()
+		task.spawn(function()
+			if inputAmount <= 0 then notify("กรุณากรอกจำนวนเงินมากกว่า 0", "ATM") return end
+			local ok, r = depositCash(inputAmount)
+			notify(ok and ("ฝากเงิน " .. fmtMoney(r) .. " สำเร็จ") or tostring(r), "ATM")
+		end)
+	end,
+})
+TabBank:Button({
+	Title = "ฝากเงินทั้งหมดในตัว (Deposit All)",
+	Callback = function()
+		task.spawn(function()
+			local ok, r = depositCash(getCash())
+			notify(ok and ("ฝากเงินทั้งหมด " .. fmtMoney(r) .. " สำเร็จ") or tostring(r), "ATM")
+		end)
+	end,
+})
+TabBank:Button({
+	Title = "วาปไปจุด ATM",
+	Callback = function()
+		local ok = tpToATM()
+		notify(ok and "วาปไปที่ตู้ ATM เรียบร้อย" or "ไม่พบตัวละคร", "ATM")
+	end,
+})
+
+section(TabBank, "ออโต้ฝากเงิน")
+TabBank:Toggle({
+	Title = "ออโต้ฝากหลังจบแต่ละรอบ",
+	Desc = "ฝากเงินทั้งหมดเมื่อเงินในตัวถึงยอดขั้นต่ำที่ตั้งไว้",
+	Value = CFG.AutoDeposit,
+	Callback = function(s) CFG.AutoDeposit = s and true or false end,
+})
+TabBank:Slider({
+	Title = "ยอดขั้นต่ำที่จะฝากอัตโนมัติ",
+	Step = 500,
+	Value = { Min = 500, Max = 100000, Default = CFG.AutoDepositMin },
+	Callback = function(v) CFG.AutoDepositMin = tonumber(v) or CFG.AutoDepositMin end,
+})
+
+-- ---------- แท็บ แมนนวล ----------
+section(TabMan, "ตรวจสอบ / ควบคุมตัวละคร")
+TabMan:Button({
+	Title = "เช็ค order ในกระเป๋า",
+	Callback = function()
+		local ok = hasOrderTool()
+		notify(ok and "มี 'Wacdonlas Order' ในกระเป๋า → ไปส่งได้เลย" or "ไม่มี order ในกระเป๋า")
+	end,
+})
+TabMan:Button({
+	Title = "ลุก (หยุดนั่งทันที)",
+	Callback = function() standNow(); restoreChar(); notify("ลุกแล้ว") end,
+})
+TabMan:Button({
+	Title = "นั่ง",
+	Callback = function() sitNow(); notify("นั่งแล้ว") end,
+})
+
+section(TabMan, "ทำทีละขั้น")
+TabMan:Button({
+	Title = "วาปไป Beacon",
+	Callback = function()
+		local p = beaconPos()
+		if not p then notify("หา beacon ไม่เจอ") return end
+		sitNow()
+		warpTo(p)
+		notify("วาปไป Beacon แล้ว")
+	end,
+})
+TabMan:Button({
+	Title = "ส่ง order ตอนนี้ (ตามที่เลือก)",
+	Callback = function()
+		runOnce(function(myId)
+			BOT.Running = true
+			local ok, why = placeOrder(myId)
+			if not ok then
+				notify(tostring(why))
+			else
+				waitOrderTool(myId, 2)
+				notify(hasOrderTool() and "tool เข้ากระเป๋าแล้ว" or "ยังไม่เห็น tool ในกระเป๋า")
+			end
+			BOT.Running = false
+		end)
+	end,
+})
+TabMan:Button({
+	Title = "วาปไปจุดส่ง (XXBaysideMarkers)",
+	Callback = function()
+		local t = markerTarget()
+		local p = t and t.pos or fallbackDeliveryPos()
+		if not p then notify("ยังไม่พบจุดส่ง (ต้องส่ง order ก่อน)") return end
+		sitNow()
+		warpTo(p)
+		notify("วาปไปจุดส่งแล้ว" .. (t and (" (" .. t.name .. ")") or ""))
+	end,
+})
+TabMan:Button({
+	Title = "ยิง prompt จน ProximityPrompt ถูกใช้",
+	Callback = function()
+		runOnce(function(myId)
+			BOT.Running = true
+			local t = markerTarget()
+			if not t then notify("ไม่พบ marker/prompt"); BOT.Running = false; return end
+			if not goTo(t.pos, "จุดส่ง " .. t.name, myId) then BOT.Running = false; return end
+			standFast()
+			local res, why = firePromptUntilDone(myId, t)
+			notify(("จบ: %s%s"):format(res, why and (" - " .. why) or ""))
+			BOT.Running = false
+		end)
+	end,
+})
+TabMan:Button({
+	Title = "ทำ 1 รอบเต็ม",
+	Callback = function()
+		runOnce(function(myId)
+			BOT.Running = true
+			BOT.State = "ทำ 1 รอบ..."
+			local r = jobRound(myId)
+			notify("รอบจบ: " .. tostring(r))
+			BOT.Running = false
+		end)
+	end,
+})
+
+section(TabMan, "อื่น ๆ")
+TabMan:Button({
+	Title = "จำจุด beacon จากที่ยืนอยู่",
+	Callback = function()
+		local r = root()
+		if not r then notify("ไม่พบตัวละคร") return end
+		CFG.BeaconPos = r.Position
+		print(("[BayJob] BeaconPos = Vector3.new(%.2f, %.2f, %.2f)"):format(r.Position.X, r.Position.Y, r.Position.Z))
+		notify("จำจุด beacon แล้ว")
+	end,
+})
+TabMan:Button({
+	Title = "หยุดทุกอย่าง",
+	Callback = function()
+		stopBot()
+		if autoToggle then pcall(function() autoToggle:Set(false) end) end
+		notify("หยุดแล้ว")
+	end,
+})
+
+-- ---------- แท็บ ตั้งค่า ----------
+local function addSlider(title, key, min, max, step)
+	TabSet:Slider({
+		Title = title,
+		Step = step,
+		Value = { Min = min, Max = max, Default = CFG[key] },
+		Callback = function(v) CFG[key] = tonumber(v) or CFG[key] end,
+	})
+end
+
+section(TabSet, "ความเร็วการวาป")
+addSlider("รอหลังวาป (WarpWait)", "WarpWait", 0.01, 0.5, 0.01)
+addSlider("รอก่อนลองวาปใหม่ (RetryWait)", "RetryWait", 0.01, 0.5, 0.01)
+addSlider("รอหลังส่งงานเสร็จ (AfterDoneDelay)", "AfterDoneDelay", 0, 1, 0.01)
+
+section(TabSet, "จังหวะรอบงาน")
+addSlider("เว้นระหว่างรอบ (RoundDelay)", "RoundDelay", 0, 3, 0.05)
+addSlider("ความถี่ยิง prompt (วินาที)", "PromptInterval", 0.05, 1, 0.05)
+addSlider("ยิง prompt นานสุดต่อจุด (วินาที)", "MaxPromptSeconds", 3, 30, 1)
+
+section(TabSet, "ตัวเลือก")
+TabSet:Toggle({
+	Title = "นั่งตอนวาป (SitWhileWarp)",
+	Value = CFG.SitWhileWarp,
+	Callback = function(s) CFG.SitWhileWarp = s and true or false end,
+})
+
+pcall(function() Window:SelectTab(1) end)
+
+startSitLoop()
+
+player.CharacterAdded:Connect(function()
+	task.wait(0.2)
+	if isSitting then setSitState(true) end
+end)
+
+local uiAlive = true
+task.spawn(function()
+	while uiAlive do
+		local r = root()
+		local bp = beaconPos()
+		local t = markerTarget()
+
+		local txt = ("%s\nรอบ: %d | order: %d | ยิง prompt: %d | ฝาก: %d\nเมนูที่ใช้: '%s'\nผล order ล่าสุด: %s\norder ในกระเป๋า: %s\nmarker: %s\nprompt: %s\nSit: %s | ออโต้: %s\nXYZ: %s\nBeacon: %s"):format(
+			BOT.State, BOT.Loops, BOT.Orders, BOT.Presses, BOT.Deposits,
+			tostring(BOT.OrderKey or CFG.OrderKey),
+			BOT.LastResult,
+			hasOrderTool() and "มี" or "ไม่มี",
+			t and t.name or BOT.MarkerName,
+			t and t.info or BOT.PromptInfo,
+			isSitting and "นั่ง" or "ลุก", BOT.Running and "เปิด" or "ปิด",
+			r and ("%.1f, %.1f, %.1f"):format(r.Position.X, r.Position.Y, r.Position.Z) or "-",
+			bp and ("%.1f, %.1f, %.1f"):format(bp.X, bp.Y, bp.Z) or "ไม่พบ")
+		pcall(function() statusPara:SetDesc(txt) end)
+
+		local bankTxt = ("เงินในตัว (Cash): %s\nเงินในธนาคาร (Bank): %s\nพิกัด ATM: %.2f, %.2f, %.2f\nออโต้ฝาก: %s (ขั้นต่ำ %s)"):format(
+			fmtMoney(getCash()), fmtMoney(getBank()),
+			CFG.ATM_POS.X, CFG.ATM_POS.Y, CFG.ATM_POS.Z,
+			CFG.AutoDeposit and "เปิด" or "ปิด", fmtMoney(CFG.AutoDepositMin))
+		pcall(function() moneyPara:SetDesc(bankTxt) end)
+
+		task.wait(1)
+	end
+end)
+
+genv.__BaysideJobUI = {
+	Destroy = function()
+		uiAlive = false
+		stopBot()
+		killSitLoop()
+		pcall(function() Window:Destroy() end)
+	end,
+}
+
+print("[BayJob] Loaded ✓ v8 (เมนูเลือก order + ATM ฝากเงิน)")
