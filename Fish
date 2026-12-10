@@ -1,0 +1,1604 @@
+--==================== Fish Bot v15 | ตกปลา + ซื้อ FishingLicense + ทิ้งปลาหลายระดับ (รวมในตัวเดียว) ====================
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Workspace = game:GetService("Workspace")
+local player = Players.LocalPlayer
+
+local WindUI = loadstring(game:HttpGet("https://raw.githubusercontent.com/Footagesus/WindUI/main/dist/main.lua"))()
+
+local genv = (typeof(getgenv) == "function" and getgenv()) or _G
+if genv.__AutoDriveUI and genv.__AutoDriveUI.Destroy then pcall(genv.__AutoDriveUI.Destroy) end
+
+local POINTS = {
+	{ name = "Lil' Pond (Lv.1)",          kind = "zone", level = 1,  pos = Vector3.new(186.88, 243.29, -748.94) },
+	{ name = "Lake O' Loot (Lv.10)",      kind = "zone", level = 10, pos = Vector3.new(590.34, 243.29, -747.82) },
+	{ name = "Big Catch Pier (Lv.40)",    kind = "zone", level = 40, pos = Vector3.new(-404.45, 243.29, 678.71) },
+	{ name = "Go Fish Docks (Lv.70)",     kind = "zone", level = 70, pos = Vector3.new(31.83, 243.29, 678.74) },
+	{ name = "Deep Sea Island (Lv.75)",   kind = "zone", level = 75, pos = Vector3.new(1694.92, 242.25, 1000.91) },
+	{ name = "Whale Waters (Lv.75)",      kind = "zone", level = 75, pos = Vector3.new(2300.59, 242.21, 1304.77) },
+	{ name = "Leviathan's Abyss (Lv.85)", kind = "zone", level = 85, pos = Vector3.new(2740.16, 255.45, -297.77) },
+	{ name = "จุดขายปลา",                 kind = "service", pos = Vector3.new(-253.75, 255.99, 380.44) },
+	{ name = "จุดซื้อเหยื่อ",              kind = "service", pos = Vector3.new(-136.21, 254.98, 151.36) },
+	{ name = "จุด ATM",                   kind = "service", pos = Vector3.new(-226.06, 254.81, 484.23) },
+}
+
+local pointByName = {}
+for _, p in ipairs(POINTS) do pointByName[p.name] = p end
+
+-- ===== ค่าเบื้องหลังทั้งหมด (ไม่มี UI ให้ปรับ) =====
+local CFG = {
+	YOffset = 0,
+	WarpWait = 0.35,
+	ArriveWait = 0.3,
+	RetryWait = 0.25,
+	FailWait = 2,
+	Tolerance = 8,
+	ExactTolerance = 0.35,
+	WarpBurst = 4,
+	BurstDelay = 0.07,
+	SettleCheck = 0.45,
+	NeverStop = true,
+	NotifyEvery = 25,
+	FindGround = false,
+	GroundOffset = 3.2,
+	KeepRotation = true,
+	UseFishSpot = true,
+	KeepCash = 0,
+
+	SitFlash = true,
+	SitFlashHold = 0,
+	NoSitGuard = true,
+
+	-- ใบอนุญาตตกปลา (ต้องมีก่อนไปโซน Lv.75 ขึ้นไป)
+	LicenseKey = "FishingLicense",
+	LicenseCost = 2500000,   -- เงินที่ต้องมีติดตัวตอนซื้อ
+	LicenseLevel = 75,       -- โซนเลเวลเท่านี้ขึ้นไปต้องมีใบอนุญาต
+	LicenseMargin = 5000,    -- เงินเผื่อซื้อเหยื่อหลังซื้อใบอนุญาต
+	LicenseRetryCooldown = 90,
+
+	FishSpot = {
+		["Big Catch Pier (Lv.40)"]  = { stand = Vector3.new(-431.90, 242.23, 732.49) },
+		["Go Fish Docks (Lv.70)"]   = { stand = Vector3.new(37.66, 242.00, 686.29) }, -- [NEW] จุดตก Lv.70
+	},
+	FaceOverride = {},
+}
+
+local BOT = {
+	Running = false, State = "ว่าง", Zone = nil, Tries = 0, Loops = 0,
+	Bait = "WormtecRegular", BuyCount = 50, BuyChunk = 50,
+	BagFallback = 17,
+	RodKey = nil, RodBlocked = nil, RodBought = {},
+	AnchorFish = false, FaceLock = true, -- [FIX v15] ห้าม Anchor: ทำให้ตำแหน่งไม่ซิงก์ไปเซิร์ฟ
+	StepDelay = 0.25, FinishDelay = 0.35, MinigameTimeout = 40, MinBiteWait = 1.0, AfterBiteDelay = 0.4,
+	DefaultGUID = "6c97cf5b-87b8-4b36-a735-5f9a1248963f",
+	castTime = 0, bite = nil, evConn = nil,
+	Smart = true,
+	AutoZone = true, AutoBait = true, AutoRod = true, AutoDeposit = true,
+	LevelOverride = 0,
+	LicenseBought = false, LicenseCooldown = 0,
+}
+
+local runId, busy = 0, false
+local flashUntil = 0
+local guardConn, charConn
+
+local lockTarget, lockTol, lockLast = nil, 0.25, 0
+local lockFlip = false
+local function lockAt(pos, tol)
+	lockTarget, lockTol, lockLast = pos, tol or 0.25, 0
+end
+local function unlockPos()
+	lockTarget = nil
+end
+
+local function notify(msg)
+	print("[FishBot] " .. msg)
+	pcall(function() WindUI:Notify({ Title = "Fish Bot", Content = msg, Duration = 3 }) end)
+end
+
+local function root()
+	local c = player.Character
+	return c and c:FindFirstChild("HumanoidRootPart")
+end
+
+local function live(myId) return runId == myId end
+local function botLive(myId) return BOT.Running and runId == myId end
+
+local function flatDist(a, b) return Vector3.new(a.X - b.X, 0, a.Z - b.Z).Magnitude end
+local function flatUnit(v)
+	local f = Vector3.new(v.X, 0, v.Z)
+	if f.Magnitude < 1e-4 then return nil end
+	return f.Unit
+end
+
+local function isAlive()
+	local c = player.Character
+	local h = c and c:FindFirstChildOfClass("Humanoid")
+	return h ~= nil and h.Health > 0
+end
+
+-- ============================ นั่งแว้บเดียว / ลุกทันที ============================
+local function setSitState(state)
+	local c = player.Character
+	local h = c and c:FindFirstChildOfClass("Humanoid")
+	if not h then return end
+	h.Sit = state
+	if state then
+		pcall(function() h:ChangeState(Enum.HumanoidStateType.Seated) end)
+	end
+end
+
+local function standNow()
+	local c = player.Character
+	local h = c and c:FindFirstChildOfClass("Humanoid")
+	if not h then return end
+	h.Sit = false
+	if h.SeatPart or h:GetState() == Enum.HumanoidStateType.Seated then
+		pcall(function() h:ChangeState(Enum.HumanoidStateType.GettingUp) end)
+	end
+end
+
+guardConn = RunService.Heartbeat:Connect(function()
+	if not BOT.Running then return end
+	local c = player.Character
+	local h = c and c:FindFirstChildOfClass("Humanoid")
+	if not h or h.Health <= 0 then return end
+
+	if CFG.NoSitGuard and os.clock() >= flashUntil then
+		if h.Sit or h:GetState() == Enum.HumanoidStateType.Seated then
+			h.Sit = false
+			pcall(function() h:ChangeState(Enum.HumanoidStateType.GettingUp) end)
+		end
+	end
+
+	if lockTarget then
+		local r = c:FindFirstChild("HumanoidRootPart")
+		if r then
+			if (r.Position - lockTarget).Magnitude > lockTol or os.clock() - lockLast >= 0.5 then
+				lockFlip = not lockFlip
+				local jitter = Vector3.new(0, lockFlip and 0.03 or 0, 0) -- ให้ตำแหน่งเปลี่ยนจริง เซิร์ฟจะได้รับอัปเดตเสมอ
+				r.CFrame = CFrame.new(lockTarget + jitter) * r.CFrame.Rotation
+				r.AssemblyLinearVelocity = Vector3.zero
+				r.AssemblyAngularVelocity = Vector3.zero
+				lockLast = os.clock()
+			end
+		end
+	end
+end)
+
+local function restoreChar()
+	local c = player.Character
+	local h = c and c:FindFirstChildOfClass("Humanoid")
+	if h then pcall(function() h.PlatformStand = false h.AutoRotate = true end) end
+end
+
+local function setAnchor(on)
+	local r = root()
+	if r then pcall(function() r.Anchored = on end) end
+end
+
+-- ============================ Remotes ============================
+local XXSpin = ReplicatedStorage:WaitForChild("XXSpin", 15)
+local FishingAction = XXSpin and XXSpin:WaitForChild("FishingAction", 5)
+local FishingEvent = XXSpin and XXSpin:WaitForChild("FishingEvent", 5)
+local ShopAction = XXSpin and XXSpin:WaitForChild("ShopAction", 5)
+local BankAction = XXSpin and XXSpin:WaitForChild("BankAction", 5)
+
+local function tryRequire(name)
+	local m = XXSpin and XXSpin:FindFirstChild(name)
+	if not m then return nil end
+	local ok, r = pcall(require, m)
+	return ok and r or nil
+end
+
+local XXNet = tryRequire("XXNet")
+local CarryCapacity = tryRequire("CarryCapacity")
+local FishingData = tryRequire("FishingData")
+
+if not (XXNet and FishingAction and ShopAction and BankAction) then
+	warn("[FishBot] ไม่พบ Remote/XXNet ของเกม")
+end
+
+local function token() return XXNet.token() end
+
+local BAIT_ORDER = { "WormtecRegular", "WormtecPro", "WormtecUltimate", "PrawntecRegular", "PrawntecPro", "PrawntecUltimate", "Squidtec", "LeviathanLure" }
+local BAIT = {
+	WormtecRegular   = { cost = 20,   ammo = "fish_bait_wormtec_regular",   name = "Red Worm",      level = 1 },
+	WormtecPro       = { cost = 25,   ammo = "fish_bait_wormtec_pro",       name = "Night Crawler", level = 10 },
+	WormtecUltimate  = { cost = 30,   ammo = "fish_bait_wormtec_ultimate",  name = "Golden Worm",   level = 25 },
+	PrawntecRegular  = { cost = 35,   ammo = "fish_bait_prawntec_regular",  name = "Sea Shrimp",    level = 40 },
+	PrawntecPro      = { cost = 40,   ammo = "fish_bait_prawntec_pro",      name = "Tiger Prawn",   level = 55 },
+	PrawntecUltimate = { cost = 45,   ammo = "fish_bait_prawntec_ultimate", name = "King Prawn",    level = 70 },
+	Squidtec         = { cost = 100,  ammo = "fish_bait_squidtec",          name = "Deep Squid",    level = 75 },
+	LeviathanLure    = { cost = 2000, ammo = "fish_bait_leviathan",         name = "Kraken Lure",   level = 85 },
+}
+
+if FishingData and typeof(FishingData.BAITS) == "table" then
+	for k, d in pairs(FishingData.BAITS) do
+		if BAIT[k] and typeof(d) == "table" then
+			BAIT[k].cost = tonumber(d.cost) or BAIT[k].cost
+			BAIT[k].ammo = d.ammoType or BAIT[k].ammo
+			BAIT[k].name = d.displayName or BAIT[k].name
+			BAIT[k].level = tonumber(d.level or d.levelRequired or d.requiredLevel or d.minLevel or d.unlockLevel) or BAIT[k].level
+		end
+	end
+end
+
+local ZONE_BAIT = {
+	["Deep Sea Island (Lv.75)"]   = "Squidtec",
+	["Whale Waters (Lv.75)"]      = "Squidtec",
+	["Leviathan's Abyss (Lv.85)"] = "LeviathanLure",
+}
+
+local CAST_FIXED = {
+	["Lil' Pond (Lv.1)"] = Vector3.new(152.2025, 250.2031, -822.2089),
+}
+
+local function norm(s)
+	local x = tostring(s):lower():gsub("fish_bait_", ""):gsub("[%s_]", "")
+	return x
+end
+
+local baitNorm = {}
+for k, d in pairs(BAIT) do
+	baitNorm[norm(k)] = k
+	baitNorm[norm(d.ammo)] = k
+end
+
+local ZONE_NAMES = {}
+for _, p in ipairs(POINTS) do
+	if p.kind == "zone" then ZONE_NAMES[#ZONE_NAMES + 1] = p.name end
+end
+BOT.Zone = ZONE_NAMES[1]
+
+local SELL_POS = pointByName["จุดขายปลา"].pos
+local BAIT_POS = pointByName["จุดซื้อเหยื่อ"].pos
+local ATM_POS = pointByName["จุด ATM"].pos
+-- จุดซื้อใบอนุญาต: ใช้ร้านเดียวกับร้านเหยื่อ (ถ้าเกมขายที่อื่น แก้ตรงนี้)
+local LICENSE_POS = BAIT_POS
+
+-- ============================ กระเป๋า: อ่านค่าจริง ============================
+local function bagInfo()
+	if CarryCapacity and typeof(CarryCapacity.used) == "function" and typeof(CarryCapacity.limit) == "function" then
+		local ok1, u = pcall(CarryCapacity.used, player)
+		local ok2, l = pcall(CarryCapacity.limit, player)
+		if ok1 and ok2 then return tonumber(u) or 0, tonumber(l) or 0 end
+	end
+	local n = 0
+	for _, c in ipairs({ player:FindFirstChildOfClass("Backpack"), player.Character }) do
+		if c then
+			for _, i in ipairs(c:GetChildren()) do
+				if i:IsA("Tool") and i.Name ~= "Fists" and i:GetAttribute("IsMeleeFists") ~= true
+					and not i.Name:find("FishingRod") then
+					n += 1
+				end
+			end
+		end
+	end
+	return n, 0
+end
+
+local function bagFull()
+	local u, l = bagInfo()
+	if l > 0 then return u >= l end
+	return u >= BOT.BagFallback
+end
+
+local function baitCounts()
+	local t, total = {}, 0
+	local f = player:FindFirstChild("XXBaitInventory")
+	if f then
+		for _, v in ipairs(f:GetChildren()) do
+			if v:IsA("IntValue") and v.Value > 0 then
+				local k = baitNorm[norm(v.Name)] or v.Name
+				t[k] = (t[k] or 0) + v.Value
+				total += v.Value
+			end
+		end
+	end
+	return t, total
+end
+
+local function hasBait(zonePoint)
+	local t, total = baitCounts()
+	local req = ZONE_BAIT[zonePoint.name]
+	if req then return (t[req] or 0) > 0 end
+	return total > 0
+end
+
+local function getCash()
+	local v = tonumber(player:GetAttribute("Cash"))
+	if v == nil then v = tonumber(player:GetAttribute("Money")) end
+	return math.floor(v or 0)
+end
+
+local function getBank() return math.floor(tonumber(player:GetAttribute("Bank")) or 0) end
+
+local function fmtMoney(n)
+	local s = tostring(math.floor(n))
+	while true do
+		local k
+		s, k = s:gsub("^(-?%d+)(%d%d%d)", "%1,%2")
+		if k == 0 then break end
+	end
+	return "$" .. s
+end
+
+local function getLevel()
+	if BOT.LevelOverride and BOT.LevelOverride > 0 then return math.floor(BOT.LevelOverride) end
+	for _, k in ipairs({ "Level", "FishingLevel", "FishLevel", "level", "fishingLevel", "Lv" }) do
+		local v = tonumber(player:GetAttribute(k))
+		if v and v > 0 then return math.floor(v) end
+	end
+	local function fromFolder(f, names)
+		if not f then return nil end
+		for _, n in ipairs(names) do
+			local o = f:FindFirstChild(n)
+			if o and o:IsA("ValueBase") then
+				local v = tonumber(o.Value)
+				if v and v > 0 then return math.floor(v) end
+			end
+		end
+		return nil
+	end
+	local lv = fromFolder(player:FindFirstChild("leaderstats"), { "Level", "Fishing Level", "FishingLevel", "Lv", "Lvl" })
+	if lv then return lv end
+	for _, fn in ipairs({ "XXStats", "Stats", "Data", "XXData" }) do
+		lv = fromFolder(player:FindFirstChild(fn), { "Level", "FishingLevel", "FishLevel" })
+		if lv then return lv end
+	end
+	return 1
+end
+
+-- ============================ [NEW] ใบอนุญาตตกปลา ============================
+local function truthy(v)
+	if v == nil or v == false then return false end
+	if typeof(v) == "number" then return v > 0 end
+	if typeof(v) == "string" then
+		local s = v:lower()
+		return s ~= "" and s ~= "false" and s ~= "0"
+	end
+	return true
+end
+
+local function licMatch(s)
+	return typeof(s) == "string" and norm(s):find(norm(CFG.LicenseKey), 1, true) ~= nil
+end
+
+-- เช็กว่าซื้อใบอนุญาตแล้วหรือยัง: ดู Attribute / ValueBase / Tool / Folder ที่ชื่อมี "FishingLicense"
+-- + ธงในสคริปต์ (ตั้งเมื่อซื้อสำเร็จ)
+local function hasLicense()
+	if BOT.LicenseBought then return true end
+	for k, v in pairs(player:GetAttributes()) do
+		if licMatch(k) and truthy(v) then return true end
+	end
+	local function scan(c, depth)
+		for _, i in ipairs(c:GetChildren()) do
+			if licMatch(i.Name) then
+				if i:IsA("ValueBase") then
+					if truthy(i.Value) then return true end
+				else
+					return true
+				end
+			end
+			for k, v in pairs(i:GetAttributes()) do
+				if licMatch(k) and truthy(v) then return true end
+			end
+			if depth < 2 and (i:IsA("Folder") or i:IsA("Configuration")) then
+				if scan(i, depth + 1) then return true end
+			end
+		end
+		return false
+	end
+	local ok, found = pcall(function()
+		for _, c in ipairs(player:GetChildren()) do
+			if c.Name ~= "PlayerGui" and c.Name ~= "PlayerScripts" then
+				if licMatch(c.Name) then
+					if not c:IsA("ValueBase") or truthy(c.Value) then return true end
+				end
+				if c:IsA("Folder") or c:IsA("Configuration") or c:IsA("Backpack") then
+					if scan(c, 1) then return true end
+				end
+			end
+		end
+		local ch = player.Character
+		if ch and scan(ch, 2) then return true end
+		return false
+	end)
+	return ok and found or false
+end
+
+local function zoneNeedsLicense(p)
+	return (p.level or 1) >= CFG.LicenseLevel
+end
+
+-- โซนนี้เลือกได้ไหม (ถ้าต้องใช้ใบอนุญาตแต่ยังไม่มี ต้องมีเงินพอซื้อ และไม่อยู่ในช่วงพักหลังซื้อพลาด)
+local function licenseOk(p, funds)
+	if not zoneNeedsLicense(p) then return true end
+	if hasLicense() then return true end
+	if os.clock() < BOT.LicenseCooldown then return false end
+	return funds >= CFG.LicenseCost + CFG.LicenseMargin
+end
+
+-- ============================ เบ็ด ============================
+local ROD_BY_KEY = {}
+do
+	local arr = {}
+	if FishingData and typeof(FishingData.RODS) == "table" then
+		for k, d in pairs(FishingData.RODS) do
+			if typeof(d) == "table" then arr[#arr + 1] = { key = tostring(k), d = d } end
+		end
+	end
+	table.sort(arr, function(a, b)
+		local oa, ob = tonumber(a.d.order) or 999, tonumber(b.d.order) or 999
+		if oa ~= ob then return oa < ob end
+		return a.key < b.key
+	end)
+	for _, e in ipairs(arr) do
+		ROD_BY_KEY[e.key] = {
+			key = e.key,
+			name = tostring(e.d.displayName or e.key),
+			cost = tonumber(e.d.cost) or 0,
+			level = e.d.level,
+		}
+	end
+end
+
+local function rodTools()
+	local out = {}
+	for _, c in ipairs({ player:FindFirstChildOfClass("Backpack"), player.Character }) do
+		if c then
+			for _, i in ipairs(c:GetChildren()) do
+				if i:IsA("Tool") and i.Name:find("FishingRod") then out[#out + 1] = i end
+			end
+		end
+	end
+	return out
+end
+
+local function endsWith(s, suf)
+	return suf ~= "" and #s >= #suf and s:sub(-#suf) == suf
+end
+
+local function toolIsRod(tool, info)
+	local k, d = norm(info.key), norm(info.name)
+	local function m(s)
+		s = norm(s)
+		return s == k or s == d or s == "fishingrod" .. k or endsWith(s, k) or endsWith(s, d)
+	end
+	if m(tool.Name) then return true end
+	for _, v in pairs(tool:GetAttributes()) do
+		if typeof(v) == "string" and m(v) then return true end
+	end
+	return false
+end
+
+local function ownsRod(key)
+	local info = ROD_BY_KEY[key]
+	if not info then return false end
+	if BOT.RodBought[key] then return true end
+	for _, t in ipairs(rodTools()) do
+		if toolIsRod(t, info) then return true end
+	end
+	return false
+end
+
+local function autoBaitCandidates(zone, lv)
+	local req = ZONE_BAIT[zone.name]
+	if req then return { req } end
+	local funds = getCash() + getBank()
+	local out = {}
+	for i = #BAIT_ORDER, 1, -1 do
+		local k = BAIT_ORDER[i]
+		local d = BAIT[k]
+		if (not d.level or d.level <= lv) and d.cost <= funds then out[#out + 1] = k end
+	end
+	if #out == 0 then out[1] = BAIT_ORDER[1] end
+	return out
+end
+
+local function autoZoneName(lv)
+	local funds = getCash() + getBank()
+	local have = baitCounts()
+	local best
+	for _, p in ipairs(POINTS) do
+		if p.kind == "zone" and (p.level or 1) <= lv then
+			local ok = licenseOk(p, funds) -- [NEW]
+			local req = ZONE_BAIT[p.name]
+			if ok and req then
+				local d = BAIT[req]
+				if (d.level and d.level > lv) or (funds < d.cost and (have[req] or 0) <= 0) then ok = false end
+			end
+			if ok and (not best or (p.level or 1) > (best.level or 1)) then best = p end
+		end
+	end
+	return best and best.name or ZONE_NAMES[1]
+end
+
+local function rodRank(info) return (tonumber(info.level) or 0) * 1e6 + (info.cost or 0) end
+
+local function bestOwnedRod()
+	local best
+	for key, info in pairs(ROD_BY_KEY) do
+		if ownsRod(key) and (not best or rodRank(info) > rodRank(best)) then best = info end
+	end
+	return best
+end
+
+local function autoRodKey(lv)
+	local funds = getCash() + getBank()
+	local best = bestOwnedRod()
+	for key, info in pairs(ROD_BY_KEY) do
+		local rlv = tonumber(info.level) or 0
+		if rlv <= lv and info.cost <= funds and (not best or rodRank(info) > rodRank(best)) then best = info end
+	end
+	return best and best.key or nil
+end
+
+-- ============================ SMART ============================
+local function smartBaitKey(zone, lv)
+	local req = ZONE_BAIT[zone.name]
+	if req then return req end
+	local have = baitCounts()
+	local candidates = autoBaitCandidates(zone, lv)
+	for _, k in ipairs(candidates) do
+		if (have[k] or 0) > 0 then return k end
+	end
+	return candidates[1]
+end
+
+local function buyCountFor(zone, lv)
+	local want = math.max(1, math.floor(BOT.BuyCount))
+	if not BOT.Smart then return want end
+	local key = ZONE_BAIT[zone.name] or smartBaitKey(zone, lv)
+	local cost = math.max(BAIT[key].cost, 1)
+	local funds = getCash() + getBank()
+	return math.max(1, math.min(want, math.floor(funds / cost)))
+end
+
+local function smartRodKey(lv, zone)
+	local funds = getCash() + getBank()
+	local baitKey = ZONE_BAIT[zone.name] or smartBaitKey(zone, lv)
+	local reserve = math.max(BAIT[baitKey].cost, 1) * buyCountFor(zone, lv)
+	-- [NEW] ถึงเลเวลที่ต้องใช้ใบอนุญาตแล้วแต่ยังไม่ซื้อ → กันเงินไว้ซื้อใบอนุญาตก่อนซื้อเบ็ด
+	if lv >= CFG.LicenseLevel and not hasLicense() then reserve += CFG.LicenseCost end
+	local best = bestOwnedRod()
+	for key, info in pairs(ROD_BY_KEY) do
+		local rlv = tonumber(info.level) or 0
+		if rlv <= lv and info.cost <= funds - reserve and (not best or rodRank(info) > rodRank(best)) then best = info end
+	end
+	return best and best.key or nil
+end
+
+local function smartZoneName(lv)
+	local funds = getCash() + getBank()
+	local have, total = baitCounts()
+	local best, bestScore
+	for _, p in ipairs(POINTS) do
+		if p.kind == "zone" and (p.level or 1) <= lv and licenseOk(p, funds) then -- [NEW]
+			local req = ZONE_BAIT[p.name]
+			local ok, stock = true, 0
+			if req then
+				local d = BAIT[req]
+				stock = have[req] or 0
+				if (d.level and d.level > lv) or (stock <= 0 and funds < d.cost) then ok = false end
+			else
+				stock = total
+			end
+			if ok then
+				local score = (p.level or 1) * 1000
+				if stock > 0 then score += 400 + math.min(stock, 99) end
+				if p.name == BOT.Zone then score += 25 end
+				if not bestScore or score > bestScore then best, bestScore = p, score end
+			end
+		end
+	end
+	return best and best.name or ZONE_NAMES[1]
+end
+
+local function depositReserve(zone)
+	local lv = getLevel()
+	local baitKey = ZONE_BAIT[zone.name]
+		or (BOT.Smart and smartBaitKey(zone, lv))
+		or (BOT.AutoBait and autoBaitCandidates(zone, lv)[1])
+		or BOT.Bait
+	local reserve = math.max(BAIT[baitKey].cost, 1) * buyCountFor(zone, lv)
+	local rk = BOT.RodKey
+	if rk and ROD_BY_KEY[rk] and not ownsRod(rk) then reserve += ROD_BY_KEY[rk].cost end
+	return math.max(CFG.KeepCash, reserve)
+end
+
+local function getRod()
+	local pref = BOT.RodKey and ROD_BY_KEY[BOT.RodKey]
+	if pref then
+		for _, t in ipairs(rodTools()) do
+			if toolIsRod(t, pref) then return t end
+		end
+	end
+	local char = player.Character
+	if char then
+		for _, i in ipairs(char:GetChildren()) do
+			if i:IsA("Tool") and i.Name:find("FishingRod") then return i end
+		end
+	end
+	local bp = player:FindFirstChild("Backpack")
+	if bp then
+		for _, i in ipairs(bp:GetChildren()) do
+			if i:IsA("Tool") and i.Name:find("FishingRod") then return i end
+		end
+	end
+	return nil
+end
+
+local function equipRod(rod)
+	local char = player.Character
+	if not rod or not char then return rod end
+	if rod.Parent ~= char then
+		local hum = char:FindFirstChildOfClass("Humanoid")
+		if hum then hum:EquipTool(rod) task.wait(0.2) end
+	end
+	return rod
+end
+
+-- ============================ วาป ============================
+local function surfaceGroundAt(x, z, yRef)
+	local ex = {}
+	for _, pl in ipairs(Players:GetPlayers()) do
+		if pl.Character then ex[#ex + 1] = pl.Character end
+	end
+	local rp = RaycastParams.new()
+	rp.FilterType = Enum.RaycastFilterType.Exclude
+	rp.IgnoreWater = true
+	rp.RespectCanCollide = true
+	for _ = 1, 6 do
+		rp.FilterDescendantsInstances = ex
+		local r = Workspace:Raycast(Vector3.new(x, yRef + 90, z), Vector3.new(0, -220, 0), rp)
+		if not r then return nil end
+		local y = r.Position.Y
+		if y < yRef - 26 then return nil end
+		if y <= yRef + 6 and r.Normal.Y >= 0.55 then return y end
+		ex[#ex + 1] = r.Instance
+	end
+	return nil
+end
+
+local function resolvePos(pos)
+	if Workspace.StreamingEnabled then
+		pcall(function() Workspace:RequestStreamAroundAsync(pos, 1.5) end)
+	end
+	local p = pos + Vector3.new(0, CFG.YOffset, 0)
+	if not CFG.FindGround then return p end
+	local gy = surfaceGroundAt(p.X, p.Z, math.max(p.Y, 251))
+	if gy then return Vector3.new(p.X, gy + CFG.GroundOffset, p.Z) end
+	return p
+end
+
+local function warpTo(pos)
+	local character = player.Character or player.CharacterAdded:Wait()
+	local r = character and character:FindFirstChild("HumanoidRootPart")
+	if not r then return false end
+
+	local burst = math.max(1, math.floor(CFG.WarpBurst))
+	if CFG.SitFlash then
+		flashUntil = os.clock() + burst * CFG.BurstDelay + math.max(CFG.SitFlashHold, 0) + 0.3
+		setSitState(true)
+	end
+
+	local rot = CFG.KeepRotation and r.CFrame.Rotation or CFrame.new().Rotation
+	local cf = CFrame.new(pos) * rot
+
+	for _ = 1, burst do
+		local rr = root()
+		if not rr then break end
+		rr.CFrame = cf
+		rr.AssemblyLinearVelocity = Vector3.zero
+		rr.AssemblyAngularVelocity = Vector3.zero
+		task.wait(CFG.BurstDelay)
+	end
+
+	if CFG.SitFlash then
+		if CFG.SitFlashHold > 0 then task.wait(CFG.SitFlashHold) end
+		standNow()
+		task.wait(0.05)
+		local rr = root()
+		if rr then
+			rr.CFrame = cf
+			rr.AssemblyLinearVelocity = Vector3.zero
+			rr.AssemblyAngularVelocity = Vector3.zero
+		end
+		flashUntil = 0
+	end
+	return true
+end
+
+local function goTo(pos, label, myId, exact, force)
+	if force == nil then force = true end -- [FIX v15] ทุกครั้งต้องวาปจริงอย่างน้อย 1 รอบ
+	local forceFirst = force
+	unlockPos()
+	local tol = exact and CFG.ExactTolerance or CFG.Tolerance
+	local target = resolvePos(pos)
+	local tries = 0
+	while live(myId) do
+		if not isAlive() then
+			BOT.State = "รอเกิดใหม่..."
+			task.wait(1)
+			continue
+		end
+		local r = root()
+		if not forceFirst and r and (r.Position - target).Magnitude <= tol then
+			if exact then lockAt(target, tol) end
+			standNow()
+			task.wait(CFG.ArriveWait)
+			local rr = root()
+			if rr and (rr.Position - target).Magnitude <= tol then
+				BOT.Tries = 0
+				if exact then
+					rr.CFrame = CFrame.new(target) * rr.CFrame.Rotation
+					rr.AssemblyLinearVelocity = Vector3.zero
+					rr.AssemblyAngularVelocity = Vector3.zero
+				end
+				return true
+			end
+		end
+		tries += 1
+		BOT.Tries = tries
+		BOT.State = ("วาปไป %s (ครั้งที่ %d)"):format(label, tries)
+		if forceFirst then
+			-- เด้งขึ้นไปก่อนแล้วค่อยวาปกลับ: ตำแหน่งเปลี่ยนจริง เซิร์ฟจึงรับตำแหน่งใหม่แน่นอน
+			warpTo(target + Vector3.new(0, 5, 0))
+			task.wait(0.2)
+			forceFirst = false
+		end
+		warpTo(target)
+		task.wait(CFG.WarpWait)
+
+		if exact then lockAt(target, tol) end
+		local stuck = true
+		local t0 = os.clock()
+		while os.clock() - t0 < CFG.SettleCheck do
+			if not live(myId) then break end
+			local rr = root()
+			if not rr or (rr.Position - target).Magnitude > tol then stuck = false break end
+			task.wait(0.08)
+		end
+		if stuck and live(myId) then
+			standNow()
+			task.wait(CFG.ArriveWait)
+			local rr = root()
+			if rr and (rr.Position - target).Magnitude <= tol then
+				BOT.Tries = 0
+				if exact then
+					rr.CFrame = CFrame.new(target) * rr.CFrame.Rotation
+					rr.AssemblyLinearVelocity = Vector3.zero
+					rr.AssemblyAngularVelocity = Vector3.zero
+				end
+				return true
+			end
+		end
+
+		if tries % math.max(1, CFG.NotifyEvery) == 0 then
+			notify("วาปไป " .. label .. " ยังไม่ติด วาปซ้ำต่อ (" .. tries .. " ครั้ง)")
+			target = resolvePos(pos)
+		end
+		task.wait(CFG.RetryWait)
+	end
+	BOT.Tries = 0
+	return false
+end
+
+local function arriveZone(zone, myId)
+	local spot = CFG.UseFishSpot and CFG.FishSpot[zone.name]
+	local pos = (spot and spot.stand) or zone.pos
+	return goTo(pos, zone.name, myId, true)
+end
+
+local function faceNow(dir)
+	local r = root()
+	if not r or not dir then return end
+	local look = r.CFrame.LookVector
+	if look.X * dir.X + look.Z * dir.Z > 0.9998 and math.abs(look.Y) < 0.05 then return end
+	local p = r.Position
+	r.CFrame = CFrame.lookAt(p, p + Vector3.new(dir.X, 0, dir.Z))
+	r.AssemblyAngularVelocity = Vector3.zero
+end
+
+local function scanWater(c)
+	local hits = {}
+	local rp = RaycastParams.new()
+	rp.FilterType = Enum.RaycastFilterType.Include
+	rp.FilterDescendantsInstances = { Workspace.Terrain }
+	rp.IgnoreWater = false
+	local function probe(x, z)
+		local hit = Workspace:Raycast(Vector3.new(x, c.Y + 40, z), Vector3.new(0, -120, 0), rp)
+		if hit and hit.Material == Enum.Material.Water then return hit.Position end
+		return nil
+	end
+	hits.center = probe(c.X, c.Z)
+	for _, r in ipairs({ 14, 28, 42, 54 }) do
+		for i = 0, 23 do
+			local a = i * math.pi / 12
+			local dx, dz = math.cos(a), math.sin(a)
+			local p = probe(c.X + dx * r, c.Z + dz * r)
+			if p then hits[#hits + 1] = { pos = p, r = r, dx = dx, dz = dz } end
+		end
+	end
+	return hits
+end
+
+local function riverDir(hits)
+	local sx, sz, W, near = 0, 0, 0, nil
+	for _, h in ipairs(hits) do
+		local w = 1 / (h.r + 8)
+		sx += h.dx * w
+		sz += h.dz * w
+		W += w
+		if not near or h.r < near.r then near = h end
+	end
+	if W == 0 or not near then return nil end
+	local m = math.sqrt(sx * sx + sz * sz)
+	if m / W >= 0.25 then return Vector3.new(sx / m, 0, sz / m) end
+	return Vector3.new(near.dx, 0, near.dz)
+end
+
+local function waterPoints(zone, origin, face, strict)
+	local list = {}
+	local cfix = CAST_FIXED[zone.name]
+	if cfix and flatDist(cfix, origin) <= 54 then list[1] = cfix end
+	local hits = scanWater(origin)
+	if face == nil and BOT.FaceLock then face = riverDir(hits) end
+	if hits.center then list[#list + 1] = hits.center end
+	if face and BOT.FaceLock then
+		local cone, maxDev = {}, math.rad(50)
+		for _, h in ipairs(hits) do
+			local dev = math.acos(math.clamp(h.dx * face.X + h.dz * face.Z, -1, 1))
+			if dev <= maxDev then cone[#cone + 1] = { pos = h.pos, r = h.r, dev = dev } end
+		end
+		table.sort(cone, function(a, b)
+			if a.r ~= b.r then return a.r < b.r end
+			return a.dev < b.dev
+		end)
+		for _, c in ipairs(cone) do list[#list + 1] = c.pos end
+		if #list == 0 and not strict then
+			for _, h in ipairs(hits) do list[#list + 1] = h.pos end
+			face = nil
+		end
+	else
+		for _, h in ipairs(hits) do list[#list + 1] = h.pos end
+	end
+	if #list == 0 and not strict then list[1] = origin end
+	return list, face
+end
+
+if FishingEvent then
+	BOT.evConn = FishingEvent.OnClientEvent:Connect(function(...)
+		if BOT.castTime == 0 then return end
+		if os.clock() - BOT.castTime < BOT.MinBiteWait then return end
+		local kind, guid, fish, steps = ...
+		if kind ~= "bite" then return end
+		BOT.bite = { guid = guid, fish = fish, steps = tonumber(steps) }
+	end)
+end
+
+local function waitFor(cond, timeout, myId)
+	local t0 = os.clock()
+	while os.clock() - t0 < timeout do
+		if not botLive(myId) then return false end
+		if cond() then return true end
+		task.wait(0.1)
+	end
+	return false
+end
+
+local function fishCycle(castPos, myId)
+	local rod = equipRod(getRod())
+	if not rod then return "norod" end
+	BOT.bite, BOT.castTime = nil, os.clock()
+	local ok, castResult = pcall(function() return FishingAction:InvokeServer(token(), "cast", rod, castPos) end)
+	if not ok then BOT.castTime = 0 task.wait(1) return "error" end
+	if castResult == "Cancelled" then BOT.castTime = 0 task.wait(0.6) return "cancel" end
+	local appeared = waitFor(function() return BOT.bite ~= nil end, BOT.MinigameTimeout, myId)
+	BOT.castTime = 0
+	if not appeared then return botLive(myId) and "timeout" or "stop" end
+	local info = BOT.bite
+	local guid = info.guid or BOT.DefaultGUID
+	local maxStep = info.steps or 6
+	task.wait(BOT.AfterBiteDelay)
+	for step = 2, maxStep do
+		if not botLive(myId) then return "stop" end
+		pcall(function() FishingAction:InvokeServer(token(), "reel_step", nil, step) end)
+		task.wait(BOT.StepDelay)
+	end
+	task.wait(BOT.FinishDelay)
+	if not botLive(myId) then return "stop" end
+	pcall(function() return FishingAction:InvokeServer(token(), "finish", nil, true, guid) end)
+	task.wait(0.5)
+	return "ok"
+end
+
+local function waitAlive(myId)
+	while botLive(myId) and not isAlive() do
+		BOT.State = "รอเกิดใหม่..."
+		task.wait(1)
+	end
+	return isAlive()
+end
+
+local function fishLoop(zone, myId)
+	standNow()
+	task.wait(0.05)
+	local char = player.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	local spot = CFG.UseFishSpot and CFG.FishSpot[zone.name]
+	local strict = spot ~= nil
+
+	local exactPos = resolvePos((spot and spot.stand) or zone.pos)
+	local hrp0 = root()
+	if hrp0 then
+		hrp0.CFrame = CFrame.new(exactPos) * hrp0.CFrame.Rotation
+		hrp0.AssemblyLinearVelocity = Vector3.zero
+		hrp0.AssemblyAngularVelocity = Vector3.zero
+	end
+	lockAt(exactPos, 0.25)
+	if BOT.AnchorFish then setAnchor(true) end
+
+	local origin = exactPos
+	local face = nil
+	if BOT.FaceLock then
+		face = CFG.FaceOverride[zone.name]
+		if not face and spot and spot.face then face = flatUnit(spot.face - spot.stand) end
+	end
+	local pts
+	pts, face = waterPoints(zone, origin, face, strict)
+	if face and BOT.FaceLock and #pts > 0 then
+		if hum then pcall(function() hum.AutoRotate = false end) end
+	else
+		face = nil
+	end
+
+	local result = "stop"
+	if #pts == 0 then
+		result = "nowater"
+	else
+		local idx, cancels, rounds, timeouts = 1, 0, 0, 0
+		while botLive(myId) do
+			if not waitAlive(myId) then break end
+			if bagFull() then result = "full" break end
+			if not hasBait(zone) then result = "nobait" break end
+			BOT.State = "ตกปลา @ " .. zone.name
+			if face then faceNow(face) end
+			local r = fishCycle(pts[idx], myId)
+			if r == "norod" then result = "norod" break
+			elseif r == "ok" then cancels, rounds, timeouts = 0, 0, 0
+			elseif r == "cancel" then
+				cancels += 1
+				if cancels >= 2 then
+					cancels = 0
+					idx = idx % #pts + 1
+					if idx == 1 then rounds += 1 end
+					if rounds >= 2 then result = "nowater" break end
+				end
+			elseif r == "timeout" then
+				timeouts += 1
+				if timeouts >= 2 then result = "resync" break end
+			end
+		end
+	end
+
+	setAnchor(false)
+	unlockPos()
+	if hum then pcall(function() hum.AutoRotate = true end) end
+	standNow()
+	return result
+end
+
+-- ============================ ร้าน / ธนาคาร ============================
+local function sellAll()
+	for _ = 1, 3 do
+		pcall(function() ShopAction:InvokeServer(token(), "sell_fish", "ALL") end)
+		task.wait(0.9)
+		if not bagFull() then return true end
+	end
+	return not bagFull()
+end
+
+local function withdrawCash(need)
+	local cash = getCash()
+	if cash >= need then return true end
+	local amt = math.min(need - cash, getBank())
+	if amt > 0 then
+		BOT.State = "ถอนเงิน " .. fmtMoney(amt)
+		pcall(function() BankAction:InvokeServer(token(), "withdraw", amt) end)
+		local t0 = os.clock()
+		while os.clock() - t0 < 3 and getCash() < cash + amt do task.wait(0.2) end
+	end
+	return getCash() >= need
+end
+
+local function depositCash(amt)
+	amt = math.floor(math.max(0, amt))
+	if amt <= 0 then return true end
+	local before = getBank()
+	BOT.State = "ฝากเงิน " .. fmtMoney(amt)
+	pcall(function() BankAction:InvokeServer(token(), "deposit", amt) end)
+	local t0 = os.clock()
+	while os.clock() - t0 < 2.5 do
+		if getBank() >= before + amt then return true end
+		task.wait(0.15)
+	end
+	pcall(function() BankAction:InvokeServer(token(), "deposit_all") end)
+	t0 = os.clock()
+	while os.clock() - t0 < 2.5 do
+		if getBank() > before then return true end
+		task.wait(0.15)
+	end
+	return getBank() > before
+end
+
+local function buyBait(key, n, myId)
+	local bought, fails = 0, 0
+	while bought < n and botLive(myId) do
+		local q = math.min(math.max(1, math.floor(BOT.BuyChunk)), n - bought)
+		local _, before = baitCounts()
+		BOT.State = ("ซื้อ %s x%d (%d/%d)"):format(BAIT[key].name, q, bought, n)
+		local ok, res = pcall(function() return ShopAction:InvokeServer(token(), "buy", key, q) end)
+		local gained = 0
+		if ok then
+			local t0 = os.clock()
+			while os.clock() - t0 < 2.5 do
+				if not live(myId) then break end
+				local _, now = baitCounts()
+				if now > before then gained = now - before break end
+				task.wait(0.1)
+			end
+			if gained == 0 and (res == true or res == "ok" or res == "success" or res == "bought") then
+				gained = q
+			end
+		end
+		if gained > 0 then
+			bought += gained
+			fails = 0
+		else
+			fails += 1
+			if fails >= 3 then return bought > 0, "ซื้อไม่ผ่าน (เงิน/เลเวล/ระยะ)" end
+		end
+		task.wait(0.1)
+	end
+	return bought > 0
+end
+
+local function buyRod(key, myId)
+	local info = ROD_BY_KEY[key]
+	if not info then return false, "ไม่รู้จักเบ็ดที่เลือก" end
+	if ownsRod(key) then return true end
+	if getCash() < info.cost then return false, "เงินไม่พอซื้อ " .. info.name end
+	local before = #rodTools()
+	BOT.State = "ซื้อเบ็ด " .. info.name
+	local ok = pcall(function() return ShopAction:InvokeServer(token(), "buy", key, 1) end)
+	if not ok then return false, "เรียกซื้อเบ็ดไม่ได้" end
+	local t0 = os.clock()
+	while os.clock() - t0 < 3 do
+		if not live(myId) then break end
+		local countUp = #rodTools() > before
+		local own = false
+		for _, t in ipairs(rodTools()) do
+			if toolIsRod(t, info) then own = true break end
+		end
+		if own then
+			notify("ซื้อเบ็ด " .. info.name .. " แล้ว")
+			return true
+		end
+		if countUp then
+			BOT.RodBought[key] = true
+			notify("ซื้อเบ็ด " .. info.name .. " แล้ว")
+			return true
+		end
+		task.wait(0.15)
+	end
+	return false, "ซื้อเบ็ดไม่ผ่าน (เงิน/เลเวล/ระยะ)"
+end
+
+local function needRodNow()
+	local key = BOT.RodKey
+	return key ~= nil and ROD_BY_KEY[key] ~= nil and BOT.RodBlocked ~= key and not ownsRod(key)
+end
+
+-- ============================ [NEW] ทริปซื้อ FishingLicense ============================
+-- 1) เช็กว่าซื้อแล้วหรือยัง  2) ถอนเงินให้มีติดตัว >= LicenseCost  3) ไปร้านแล้วซื้อ  4) เช็กผล
+local function licenseTrip(myId)
+	if hasLicense() then return true end
+
+	local funds = getCash() + getBank()
+	if funds < CFG.LicenseCost then
+		BOT.State = ("เงินไม่พอซื้อใบอนุญาต (%s/%s)"):format(fmtMoney(funds), fmtMoney(CFG.LicenseCost))
+		return false
+	end
+
+	if getCash() < CFG.LicenseCost then
+		if not goTo(ATM_POS, "ATM", myId) then return false end
+		lockAt(resolvePos(ATM_POS), 4)
+		withdrawCash(CFG.LicenseCost)
+		unlockPos()
+		if getCash() < CFG.LicenseCost then
+			BOT.State = "ถอนเงินซื้อใบอนุญาตไม่ครบ ลองใหม่"
+			return false
+		end
+	end
+
+	if not goTo(LICENSE_POS, "จุดซื้อใบอนุญาต", myId) then return false end
+	lockAt(resolvePos(LICENSE_POS), 4)
+
+	local before = getCash()
+	BOT.State = "ซื้อ " .. CFG.LicenseKey
+	local ok, res = pcall(function() return ShopAction:InvokeServer(token(), "buy", CFG.LicenseKey, 1) end)
+	print("[FishBot] buy " .. CFG.LicenseKey .. " ->", ok, res)
+
+	local bought = false
+	if ok then
+		local t0 = os.clock()
+		while os.clock() - t0 < 3 do
+			if not live(myId) then break end
+			-- ซื้อสำเร็จ = เจอไอเท็ม/สถานะใบอนุญาต หรือเงินลดลงเกือบเท่าราคา
+			if hasLicense() or getCash() <= before - CFG.LicenseCost * 0.9 then bought = true break end
+			task.wait(0.15)
+		end
+		if not bought and typeof(res) == "string" then
+			local s = res:lower()
+			if s:find("own") or s:find("already") then bought = true end -- เซิร์ฟบอกว่ามีอยู่แล้ว
+		end
+	end
+	unlockPos()
+
+	if bought then
+		BOT.LicenseBought = true
+		notify("ซื้อ FishingLicense แล้ว ✓")
+		return true
+	end
+
+	if live(myId) then
+		BOT.LicenseCooldown = os.clock() + CFG.LicenseRetryCooldown
+		BOT.State = "ซื้อใบอนุญาตไม่ผ่าน ไปตกโซนต่ำก่อนแล้วลองใหม่"
+		notify("ซื้อ FishingLicense ไม่ผ่าน (เซิร์ฟตอบ: " .. tostring(res) .. ")")
+	end
+	return false
+end
+
+local function shopTrip(zone, needBait, needRod, myId)
+	local lv = getLevel()
+	local candidates = {}
+	if needBait then
+		if BOT.Smart then
+			local pref = smartBaitKey(zone, lv)
+			candidates = { pref }
+			for _, k in ipairs(autoBaitCandidates(zone, lv)) do
+				if k ~= pref then candidates[#candidates + 1] = k end
+			end
+		elseif BOT.AutoBait then
+			candidates = autoBaitCandidates(zone, lv)
+		else
+			candidates = { ZONE_BAIT[zone.name] or BOT.Bait }
+		end
+	end
+	local baitKey = candidates[1]
+	local baitCost = baitKey and math.max(BAIT[baitKey].cost, 1) or 0
+	local rodKey = needRod and BOT.RodKey or nil
+	local rodInfo = rodKey and ROD_BY_KEY[rodKey] or nil
+	local rodCost = rodInfo and rodInfo.cost or 0
+	local want = needBait and buyCountFor(zone, lv) or 0
+	local need = rodCost + baitCost * want
+
+	if getCash() < need and getBank() > 0 then
+		if not goTo(ATM_POS, "ATM", myId) then return false end
+		lockAt(resolvePos(ATM_POS), 4)
+		withdrawCash(need)
+		unlockPos()
+	end
+
+	if rodInfo and getCash() < rodCost then
+		BOT.RodBlocked = rodKey
+		rodInfo, rodKey, rodCost = nil, nil, 0
+		if not needBait then return true end
+	end
+
+	if needBait then
+		local afford = false
+		for _, k in ipairs(candidates) do
+			if getCash() >= math.max(BAIT[k].cost, 1) then afford = true break end
+		end
+		if not afford then
+			BOT.State = "เงินไม่พอซื้อเหยื่อ รอลองใหม่"
+			return false
+		end
+	end
+
+	if not goTo(BAIT_POS, "จุดซื้อเหยื่อ", myId) then return false end
+
+	lockAt(resolvePos(BAIT_POS), 4)
+	local ok, res = pcall(function()
+		if rodInfo then
+			local ok2, why = buyRod(rodKey, myId)
+			if not ok2 then
+				notify(why or "ซื้อเบ็ดไม่สำเร็จ")
+				BOT.RodBlocked = rodKey
+			end
+		end
+
+		if needBait then
+			local boughtOk = false
+			for _, key in ipairs(candidates) do
+				if not botLive(myId) then return false end
+				local cost = math.max(BAIT[key].cost, 1)
+				local n = math.min(want, math.floor(getCash() / cost))
+				if n > 0 then
+					local ok3, why = buyBait(key, n, myId)
+					if ok3 then
+						BOT.Bait = key
+						notify(("ซื้อ %s x%d แล้ว"):format(BAIT[key].name, n))
+						boughtOk = true
+						break
+					elseif not (BOT.AutoBait or BOT.Smart) then
+						BOT.State = tostring(why or "ซื้อเหยื่อไม่สำเร็จ")
+						return false
+					end
+				end
+			end
+			if not boughtOk then
+				BOT.State = "ซื้อเหยื่อไม่ผ่าน (เงิน/เลเวล) รอลองใหม่"
+				return false
+			end
+		end
+		return true
+	end)
+	unlockPos()
+	if not ok then
+		warn("[FishBot] shop error: " .. tostring(res))
+		return false
+	end
+	return res
+end
+
+-- ============================ [NEW] ทิ้งปลา (เลือกได้หลายระดับ) ============================
+local WorldItems = XXSpin and XXSpin:WaitForChild("WorldItems", 5)
+
+local DROP = {
+	Enabled = false,
+	Delay = 0.45,
+	Status = "ปิดอยู่",
+	Selected = {},
+	Rarities = (FishingData and FishingData.RARITY_ORDER)
+		or { "Common", "Uncommon", "Rare", "Epic", "Legendary", "Omega", "Mythical", "Christmas" },
+	Alive = true,
+}
+for _, r in ipairs(DROP.Rarities) do DROP.Selected[r] = false end
+for _, r in ipairs({ "Common", "Uncommon", "Rare" }) do -- ค่าเริ่มต้น
+	if DROP.Selected[r] ~= nil then DROP.Selected[r] = true end
+end
+
+local function getFishRarity(tool)
+	if not tool or not tool:IsA("Tool") then return nil end
+	local a = tool:GetAttribute("Rarity")
+	if typeof(a) == "string" and DROP.Selected[a] ~= nil then return a end
+	local info = FishingData and FishingData.FISH_BY_NAME and FishingData.FISH_BY_NAME[tool.Name]
+	if info and info.rarity then return info.rarity end
+	return nil
+end
+
+local function shouldDropTool(tool)
+	local r = getFishRarity(tool)
+	return r ~= nil and DROP.Selected[r] == true
+end
+
+local function findDroppableFish()
+	local list = {}
+	for _, c in ipairs({ player:FindFirstChildOfClass("Backpack"), player.Character }) do
+		if c then
+			for _, i in ipairs(c:GetChildren()) do
+				if shouldDropTool(i) then list[#list + 1] = i end
+			end
+		end
+	end
+	return list
+end
+
+local function dropSelectedText()
+	local t = {}
+	for _, r in ipairs(DROP.Rarities) do
+		if DROP.Selected[r] then t[#t + 1] = r end
+	end
+	return #t > 0 and table.concat(t, ", ") or "(ยังไม่ได้เลือก)"
+end
+
+task.spawn(function()
+	while DROP.Alive do
+		if DROP.Enabled and WorldItems and XXNet then
+			local list = findDroppableFish()
+			if #list == 0 then
+				DROP.Status = "ทำงาน • ไม่มีปลาให้ทิ้ง • " .. dropSelectedText()
+			end
+			for _, tool in ipairs(list) do
+				if not DROP.Enabled or not DROP.Alive then break end
+				if tool and tool.Parent and shouldDropTool(tool) then
+					local ok, err = pcall(function() WorldItems:FireServer(token(), tool, 1) end)
+					DROP.Status = ok
+						and ("ทิ้งแล้ว: %s (%s)"):format(tool.Name, tostring(getFishRarity(tool)))
+						or ("Error: " .. tostring(err))
+					task.wait(DROP.Delay)
+				end
+			end
+		elseif not DROP.Enabled then
+			DROP.Status = "ปิดอยู่ • เลือก: " .. dropSelectedText()
+		end
+		task.wait(0.25)
+	end
+end)
+
+-- ============================ ลูปหลัก ============================
+local function botMain(myId)
+	standNow()
+	while botLive(myId) do
+		if not waitAlive(myId) then break end
+		BOT.Loops += 1
+
+		local lv = getLevel()
+		if BOT.Smart then
+			BOT.AutoZone, BOT.AutoBait, BOT.AutoRod, BOT.AutoDeposit = true, true, true, true
+		end
+
+		if BOT.AutoZone then BOT.Zone = BOT.Smart and smartZoneName(lv) or autoZoneName(lv) end
+		local zone = pointByName[BOT.Zone] or pointByName[ZONE_NAMES[1]]
+		if BOT.AutoRod then
+			local k = BOT.Smart and smartRodKey(lv, zone) or autoRodKey(lv)
+			if k then BOT.RodKey = k end
+		end
+		if BOT.AutoBait then
+			BOT.Bait = BOT.Smart and smartBaitKey(zone, lv) or autoBaitCandidates(zone, lv)[1]
+		end
+
+		if bagFull() then
+			if not goTo(SELL_POS, "จุดขายปลา", myId) then break end
+			lockAt(resolvePos(SELL_POS), 4)
+			BOT.State = "ขายปลา"
+			local sold = sellAll()
+			unlockPos()
+			if not sold then
+				BOT.State = "ขายไม่สำเร็จ ลองใหม่"
+				task.wait(CFG.FailWait)
+				continue
+			end
+			notify("ขายปลาแล้ว")
+			if BOT.AutoDeposit then
+				local extra = getCash() - depositReserve(zone)
+				if extra > 0 and goTo(ATM_POS, "ATM", myId) then
+					lockAt(resolvePos(ATM_POS), 4)
+					local okDep = depositCash(extra)
+					unlockPos()
+					if okDep then notify("ฝากเงิน " .. fmtMoney(extra) .. " แล้ว") end
+				end
+			end
+		end
+
+		-- [NEW] โซน Lv.75+ ต้องมี FishingLicense ก่อน → ถอนเงินให้ครบ 2.5M แล้วซื้อ
+		if zoneNeedsLicense(zone) and not hasLicense() then
+			if not licenseTrip(myId) then
+				if not botLive(myId) then break end
+				task.wait(CFG.FailWait)
+				continue
+			end
+		end
+
+		local needBait = not hasBait(zone)
+		local needRod = needRodNow()
+		if needBait or needRod then
+			if not shopTrip(zone, needBait, needRod, myId) then
+				if not botLive(myId) then break end
+				task.wait(CFG.FailWait)
+				continue
+			end
+		end
+
+		if not getRod() then
+			BOT.State = "ไม่มีคันเบ็ด รอลองใหม่"
+			task.wait(CFG.FailWait)
+			continue
+		end
+
+		if not arriveZone(zone, myId) then break end
+
+		local r = fishLoop(zone, myId)
+		if r == "stop" then break end
+		if r == "norod" then
+			BOT.State = "ไม่มีคันเบ็ด ลองใหม่"
+			task.wait(CFG.FailWait)
+		elseif r == "resync" then
+			notify("ตกไม่ติดต่อเนื่อง ตำแหน่งอาจไม่ตรงเซิร์ฟ → วาปใหม่")
+			BOT.State = "ซิงก์ตำแหน่งใหม่"
+		elseif r == "nowater" then
+			BOT.State = "หาจุดโยนไม่เจอ วาปใหม่แล้วลองต่อ"
+			task.wait(CFG.FailWait)
+		end
+		standNow()
+	end
+end
+
+local autoToggle
+
+local function runAsync(fn, persistent)
+	runId += 1
+	local myId = runId
+	task.spawn(function()
+		local t0 = os.clock()
+		while busy and os.clock() - t0 < 5 do task.wait(0.1) end
+		if myId ~= runId then return end
+		busy = true
+		while true do
+			local ok, err = pcall(fn, myId)
+			if myId ~= runId then break end
+			if not ok then
+				warn("[FishBot] error: " .. tostring(err))
+				notify("error: " .. tostring(err))
+			end
+			if not (persistent and CFG.NeverStop and BOT.Running) then break end
+			BOT.State = "รีสตาร์ทงานอัตโนมัติ..."
+			task.wait(CFG.FailWait)
+			if myId ~= runId or not BOT.Running then break end
+			standNow()
+		end
+		busy = false
+		if myId == runId then
+			BOT.Running = false
+			BOT.State = "ว่าง"
+			BOT.Tries = 0
+			if autoToggle then pcall(function() autoToggle:Set(false) end) end
+			unlockPos()
+			standNow()
+			restoreChar()
+			setAnchor(false)
+		end
+	end)
+end
+
+local function startBot()
+	if BOT.Running then return end
+	BOT.Running = true
+	BOT.RodBlocked = nil
+	BOT.Loops = 0
+	runAsync(botMain, true)
+end
+
+local function stopBot()
+	BOT.Running = false
+	BOT.State = "ว่าง"
+	BOT.Tries = 0
+	runId += 1
+	unlockPos()
+	task.spawn(function()
+		local t0 = os.clock()
+		while busy and os.clock() - t0 < 4 do task.wait(0.1) end
+		unlockPos()
+		standNow()
+		restoreChar()
+		setAnchor(false)
+	end)
+end
+
+-- ============================ UI ============================
+local Window = WindUI:CreateWindow({
+	Title = "Fishing Bot",
+	Icon = "fish",
+	Author = "v15 • ตกปลา + ใบอนุญาต + ทิ้งปลาหลายระดับ",
+	Folder = "FishBotUI",
+	Size = UDim2.fromOffset(460, 400),
+	Theme = "Dark",
+})
+
+local TabFarm = Window:Tab({ Title = "ออโต้ฟาร์ม", Icon = "fish" })
+local statusPara = TabFarm:Paragraph({ Title = "สถานะ", Desc = "ว่าง" })
+local licensePara = TabFarm:Paragraph({ Title = "FishingLicense", Desc = "กำลังตรวจสอบ..." }) -- [NEW]
+
+TabFarm:Toggle({
+	Title = "โหมดฉลาด (เลือกโซน/เหยื่อ/เบ็ด + ซื้อและฝากเอง)",
+	Value = BOT.Smart,
+	Callback = function(s)
+		BOT.Smart = s and true or false
+		if BOT.Smart then
+			BOT.AutoZone, BOT.AutoBait, BOT.AutoRod, BOT.AutoDeposit = true, true, true, true
+			notify("โหมดฉลาดเปิด: ซื้อเบ็ด/เหยื่อและเลือกโซนให้เอง")
+		else
+			notify("โหมดฉลาดปิด: ซื้อแบบออโต้ปกติ")
+		end
+	end,
+})
+
+TabFarm:Slider({
+	Title = "จำนวนเหยื่อที่ซื้อต่อรอบ",
+	Step = 1,
+	Value = { Min = 1, Max = 50, Default = 50 },
+	Callback = function(v) BOT.BuyCount = math.clamp(math.floor(tonumber(v) or 50), 1, 50) end,
+})
+
+TabFarm:Slider({
+	Title = "ซื้อครั้งละกี่อัน (ยิงซื้อครั้งเดียว)",
+	Step = 1,
+	Value = { Min = 1, Max = 50, Default = 50 },
+	Callback = function(v) BOT.BuyChunk = math.clamp(math.floor(tonumber(v) or 50), 1, 50) end,
+})
+
+autoToggle = TabFarm:Toggle({
+	Title = "เปิดออโต้ฟาร์ม (ไม่หยุดเอง)",
+	Value = false,
+	Callback = function(s) if s then startBot() else stopBot() end end,
+})
+
+-- [NEW] แท็บทิ้งปลา
+local TabDrop = Window:Tab({ Title = "ทิ้งปลา", Icon = "trash" })
+local dropPara = TabDrop:Paragraph({ Title = "สถานะ", Desc = DROP.Status })
+TabDrop:Toggle({
+	Title = "เปิดทิ้งปลาอัตโนมัติ",
+	Value = false,
+	Callback = function(s) DROP.Enabled = s and true or false end,
+})
+local rarityToggles = {}
+for _, r in ipairs(DROP.Rarities) do
+	rarityToggles[r] = TabDrop:Toggle({
+		Title = "ทิ้ง " .. r,
+		Value = DROP.Selected[r],
+		Callback = function(s) DROP.Selected[r] = s and true or false end,
+	})
+end
+TabDrop:Button({
+	Title = "เลือกทั้งหมด",
+	Callback = function()
+		for r, t in pairs(rarityToggles) do
+			DROP.Selected[r] = true
+			pcall(function() t:Set(true) end)
+		end
+	end,
+})
+TabDrop:Button({
+	Title = "ล้างทั้งหมด",
+	Callback = function()
+		for r, t in pairs(rarityToggles) do
+			DROP.Selected[r] = false
+			pcall(function() t:Set(false) end)
+		end
+	end,
+})
+
+pcall(function() Window:SelectTab(1) end)
+
+charConn = player.CharacterAdded:Connect(function()
+	task.wait(0.2)
+	if BOT.Running then standNow() end
+end)
+
+local uiAlive = true
+task.spawn(function()
+	while uiAlive do
+		pcall(function() statusPara:SetDesc(BOT.State) end)
+		pcall(function() dropPara:SetDesc(DROP.Status) end)
+		pcall(function()
+			if hasLicense() then
+				licensePara:SetDesc("✅ ซื้อแล้ว")
+			else
+				local funds = getCash() + getBank()
+				licensePara:SetDesc(("❌ ยังไม่ซื้อ • ต้องใช้ %s • มีรวม %s"):format(fmtMoney(CFG.LicenseCost), fmtMoney(funds)))
+			end
+		end)
+		task.wait(0.5)
+	end
+end)
+
+genv.__AutoDriveUI = {
+	Destroy = function()
+		uiAlive = false
+		DROP.Alive = false
+		stopBot()
+		unlockPos()
+		if guardConn then guardConn:Disconnect() guardConn = nil end
+		if charConn then charConn:Disconnect() charConn = nil end
+		if BOT.evConn then BOT.evConn:Disconnect() BOT.evConn = nil end
+		pcall(function() Window:Destroy() end)
+	end,
+}
+
+print("[FishBot] Loaded ✓ v15 ตกปลา + FishingLicense + ทิ้งปลาหลายระดับ")
