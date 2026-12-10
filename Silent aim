@@ -1,0 +1,796 @@
+--[[
+    Silent Aim + ESP + Boost FPS (FIXED UI)
+    - แก้ Colorpicker API ให้ตรงกับ WindUI
+    - เพิ่ม SafeCall กัน UI พังทั้งแผง
+    - แก้ Boost FPS restore bugs
+]]
+
+--// Services
+local Players          = game:GetService("Players")
+local RunService       = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local Lighting         = game:GetService("Lighting")
+local Workspace        = game:GetService("Workspace")
+local MaterialService  = game:GetService("MaterialService")
+local Stats            = game:GetService("Stats")
+local LocalPlayer      = Players.LocalPlayer
+local Camera           = workspace.CurrentCamera
+
+--// WindUI (พร้อมตรวจสอบ)
+local WindUI
+do
+    local ok, lib = pcall(function()
+        return loadstring(game:HttpGet("https://raw.githubusercontent.com/Footagesus/WindUI/main/dist/main.lua"))()
+    end)
+    if ok and lib then
+        WindUI = lib
+        print("[UI] WindUI loaded ✓")
+    else
+        warn("[UI] WindUI load FAILED: " .. tostring(lib))
+        return
+    end
+end
+
+--// Safe UI Helper (กัน element เดียวพังแล้วทั้งเมนูหาย)
+local function Safe(fn, ...)
+    local ok, err = pcall(fn, ...)
+    if not ok then warn("[UI Element Error] " .. tostring(err)) end
+    return ok
+end
+
+local function AddColorPicker(tab, opts)
+    -- ลองทั้งสองชื่อ (ต่างเวอร์ชันกัน)
+    local ok = pcall(function() tab:Colorpicker(opts) end)
+    if not ok then
+        pcall(function() tab:ColorPicker(opts) end)
+    end
+end
+
+--// ============ CONFIG ============
+local Config = {
+    Enabled      = true,
+    TargetPart   = "Head",
+    FovRadius    = 350,
+    ShowFov      = true,
+    WallCheck    = true,
+    LineColor    = Color3.fromRGB(255, 0, 0),
+    FovColor     = Color3.fromRGB(255, 0, 0),
+    ShowAimLine  = true,
+    ToggleKey    = Enum.KeyCode.CapsLock,
+    
+    ESP = {
+        Enabled       = true,
+        ShowBox       = true,
+        ShowName      = true,
+        ShowHealth    = true,
+        ShowDistance  = true,
+        BoxColor      = Color3.fromRGB(255, 0, 0),
+        NameColor     = Color3.fromRGB(255, 255, 255),
+        HealthColor   = Color3.fromRGB(0, 255, 0),
+        DistanceColor = Color3.fromRGB(255, 255, 255),
+        TextSize      = 16,
+        BoxThickness  = 2,
+        MaxDistance   = 0,
+    },
+    
+    BoostFPS = {
+        Enabled     = false,
+        Shadows     = true,
+        PostFX      = true,
+        Water       = true,
+        Atmosphere  = false,
+        Particles   = false,
+        Beams       = false,
+        Lights      = false,
+        Materials   = false,
+        Textures    = false,
+        PBR         = false,
+        Accessories = false,
+        Quality     = false,
+        Compat      = false,
+    },
+}
+
+--// ============ DRAWINGS ============
+local FovCircle = Drawing.new("Circle")
+FovCircle.Color     = Config.FovColor
+FovCircle.Thickness = 2
+FovCircle.NumSides  = 100
+FovCircle.Radius    = Config.FovRadius
+FovCircle.Filled    = false
+FovCircle.Visible   = Config.ShowFov
+
+local AimLine = Drawing.new("Line")
+AimLine.Color     = Config.LineColor
+AimLine.Thickness = 2
+AimLine.Visible   = false
+
+--// ============ ESP SYSTEM ============
+local ESPs = {}
+
+local function HideESP(esp)
+    for _, line in pairs(esp.Box) do line.Visible = false end
+    esp.Name.Visible = false
+    esp.HealthBar.Visible = false
+    esp.HealthBarBackground.Visible = false
+    esp.Distance.Visible = false
+    esp.Visible = false
+end
+
+local function CreateESP(player)
+    if player == LocalPlayer then return nil end
+    local esp = {
+        Player = player,
+        Box = {
+            Drawing.new("Line"), Drawing.new("Line"),
+            Drawing.new("Line"), Drawing.new("Line"),
+        },
+        Name                = Drawing.new("Text"),
+        HealthBar           = Drawing.new("Line"),
+        HealthBarBackground = Drawing.new("Line"),
+        Distance            = Drawing.new("Text"),
+    }
+    esp.Name.Center, esp.Name.Outline = true, true
+    esp.Name.Size, esp.Name.Color = Config.ESP.TextSize, Config.ESP.NameColor
+    esp.Distance.Center, esp.Distance.Outline = true, true
+    esp.Distance.Size, esp.Distance.Color = Config.ESP.TextSize - 4, Config.ESP.DistanceColor
+    esp.HealthBar.Thickness, esp.HealthBar.Color = 3, Config.ESP.HealthColor
+    esp.HealthBarBackground.Thickness = 3
+    esp.HealthBarBackground.Color = Color3.fromRGB(50, 50, 50)
+    for _, line in ipairs(esp.Box) do
+        line.Color, line.Thickness = Config.ESP.BoxColor, Config.ESP.BoxThickness
+    end
+    HideESP(esp)
+    return esp
+end
+
+local function RemoveESP(esp)
+    if not esp then return end
+    for _, line in ipairs(esp.Box) do pcall(function() line:Remove() end) end
+    pcall(function() esp.Name:Remove() end)
+    pcall(function() esp.HealthBar:Remove() end)
+    pcall(function() esp.HealthBarBackground:Remove() end)
+    pcall(function() esp.Distance:Remove() end)
+end
+
+local function UpdateESP(esp)
+    local player = esp.Player
+    if not Config.ESP.Enabled or not player or not player.Parent then HideESP(esp); return end
+    local character = player.Character
+    if not character then HideESP(esp); return end
+    local humanoid = character:FindFirstChildOfClass("Humanoid")
+    local rootPart = character:FindFirstChild("HumanoidRootPart")
+    local head     = character:FindFirstChild("Head")
+    if not humanoid or not rootPart or not head or humanoid.Health <= 0 then HideESP(esp); return end
+    
+    local distance = (rootPart.Position - Camera.CFrame.Position).Magnitude
+    if Config.ESP.MaxDistance > 0 and distance > Config.ESP.MaxDistance then HideESP(esp); return end
+    
+    local rootPos, onScreen = Camera:WorldToViewportPoint(rootPart.Position)
+    if not onScreen or rootPos.Z <= 0 then HideESP(esp); return end
+    
+    local headPos = Camera:WorldToViewportPoint(head.Position + Vector3.new(0, 0.5, 0))
+    local footPos = Camera:WorldToViewportPoint(rootPart.Position - Vector3.new(0, 3, 0))
+    local height = math.abs(headPos.Y - footPos.Y)
+    local width  = height * 0.6
+    local cx = rootPos.X
+    
+    local tl = Vector2.new(cx - width/2, headPos.Y)
+    local tr = Vector2.new(cx + width/2, headPos.Y)
+    local bl = Vector2.new(cx - width/2, footPos.Y)
+    local br = Vector2.new(cx + width/2, footPos.Y)
+    
+    if Config.ESP.ShowBox then
+        local b = esp.Box
+        b[1].From, b[1].To, b[1].Visible = tl, tr, true
+        b[2].From, b[2].To, b[2].Visible = tr, br, true
+        b[3].From, b[3].To, b[3].Visible = bl, tl, true
+        b[4].From, b[4].To, b[4].Visible = br, bl, true
+    else
+        for _, l in ipairs(esp.Box) do l.Visible = false end
+    end
+    
+    if Config.ESP.ShowName then
+        esp.Name.Position = Vector2.new(cx, headPos.Y - 20)
+        esp.Name.Text, esp.Name.Visible = player.Name, true
+    else
+        esp.Name.Visible = false
+    end
+    
+    if Config.ESP.ShowHealth then
+        local hp = math.clamp(humanoid.Health / humanoid.MaxHealth, 0, 1)
+        local bx = tl.X - 8
+        esp.HealthBarBackground.From = Vector2.new(bx, headPos.Y)
+        esp.HealthBarBackground.To   = Vector2.new(bx, footPos.Y)
+        esp.HealthBarBackground.Visible = true
+        esp.HealthBar.From = Vector2.new(bx, footPos.Y)
+        esp.HealthBar.To   = Vector2.new(bx, footPos.Y - height * hp)
+        esp.HealthBar.Visible = true
+    else
+        esp.HealthBar.Visible, esp.HealthBarBackground.Visible = false, false
+    end
+    
+    if Config.ESP.ShowDistance then
+        esp.Distance.Position = Vector2.new(cx, footPos.Y + 15)
+        esp.Distance.Text = "[" .. math.floor(distance) .. "m]"
+        esp.Distance.Visible = true
+    else
+        esp.Distance.Visible = false
+    end
+end
+
+for _, p in ipairs(Players:GetPlayers()) do ESPs[p] = CreateESP(p) end
+Players.PlayerAdded:Connect(function(p) ESPs[p] = CreateESP(p) end)
+Players.PlayerRemoving:Connect(function(p)
+    if ESPs[p] then RemoveESP(ESPs[p]); ESPs[p] = nil end
+end)
+
+--// ============ HELPERS ============
+local function GetVehicle(player)
+    if not player or not player.Character then return nil end
+    local h = player.Character:FindFirstChildOfClass("Humanoid")
+    if h and h.SeatPart and h.Sit then
+        local parent = h.SeatPart.Parent
+        while parent and parent ~= workspace do
+            if parent:IsA("Model") and parent ~= player.Character and parent ~= LocalPlayer.Character then
+                return parent
+            end
+            parent = parent.Parent
+        end
+    end
+    return nil
+end
+
+local function IsVisible(targetPart, targetPlayer)
+    if not targetPart or not targetPart.Parent then return false end
+    local origin = Camera.CFrame.Position
+    local direction = targetPart.Position - origin
+    local params = RaycastParams.new()
+    local ignore = { LocalPlayer.Character, Camera }
+    if targetPlayer then
+        local v = GetVehicle(targetPlayer)
+        if v then table.insert(ignore, v) end
+    end
+    params.FilterDescendantsInstances = ignore
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    params.IgnoreWater = true
+    local result = workspace:Raycast(origin, direction, params)
+    if not result then return true end
+    return result.Instance:IsDescendantOf(targetPart.Parent)
+end
+
+local function GetBestTarget()
+    local vp = Camera.ViewportSize
+    local center = Vector2.new(vp.X/2, vp.Y/2)
+    local shortest = Config.FovRadius
+    local bestPart, bestPlayer = nil, nil
+    for _, player in ipairs(Players:GetPlayers()) do
+        if player ~= LocalPlayer and player.Character then
+            local char = player.Character
+            local hum = char:FindFirstChildOfClass("Humanoid")
+            local part = char:FindFirstChild(Config.TargetPart)
+                or char:FindFirstChild("Head")
+                or char:FindFirstChild("HumanoidRootPart")
+            if hum and hum.Health > 0 and part then
+                local sp, on = Camera:WorldToViewportPoint(part.Position)
+                if on and sp.Z > 0 then
+                    local d = (Vector2.new(sp.X, sp.Y) - center).Magnitude
+                    if d <= shortest then
+                        if not Config.WallCheck or IsVisible(part, player) then
+                            shortest, bestPart, bestPlayer = d, part, player
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return bestPart, bestPlayer
+end
+
+--// ============ SILENT AIM HOOK ============
+local WeaponRayFilter = require(game:GetService("ReplicatedStorage"):WaitForChild("XXSpin"):WaitForChild("WeaponRayFilter"))
+local originalCast = WeaponRayFilter.cast
+
+WeaponRayFilter.cast = function(origin, direction, maxDistance, params)
+    if not Config.Enabled then
+        return originalCast(origin, direction, maxDistance, params)
+    end
+    local targetPart, targetPlayer = GetBestTarget()
+    if targetPart and targetPlayer then
+        local newDir = (targetPart.Position - origin).Unit
+        local np = RaycastParams.new()
+        np.FilterType = Enum.RaycastFilterType.Exclude
+        np.IgnoreWater = true
+        local ignore = { LocalPlayer.Character, Camera }
+        local v = GetVehicle(targetPlayer)
+        if v then table.insert(ignore, v) end
+        np.FilterDescendantsInstances = ignore
+        local result = workspace:Raycast(origin, newDir * maxDistance, np)
+        if result then
+            local hitChar = result.Instance:FindFirstAncestorOfClass("Model")
+            if hitChar and hitChar == targetPlayer.Character then
+                return result
+            end
+        end
+    end
+    return originalCast(origin, direction, maxDistance, params)
+end
+
+--// ============ RENDER LOOP ============
+RunService.RenderStepped:Connect(function()
+    local vp = Camera.ViewportSize
+    local center = Vector2.new(vp.X/2, vp.Y/2)
+    FovCircle.Position = center
+    FovCircle.Radius   = Config.FovRadius
+    FovCircle.Color    = Config.FovColor
+    FovCircle.Visible  = Config.ShowFov and Config.Enabled
+    
+    if Config.ShowAimLine and Config.Enabled then
+        local bp = GetBestTarget()
+        if bp then
+            local sp, on = Camera:WorldToViewportPoint(bp.Position)
+            if on and sp.Z > 0 then
+                AimLine.From, AimLine.To = center, Vector2.new(sp.X, sp.Y)
+                AimLine.Color, AimLine.Visible = Config.LineColor, true
+            else
+                AimLine.Visible = false
+            end
+        else
+            AimLine.Visible = false
+        end
+    else
+        AimLine.Visible = false
+    end
+    
+    for _, esp in pairs(ESPs) do
+        if esp then UpdateESP(esp) end
+    end
+end)
+
+--// ============ BOOST FPS (FIXED) ============
+local HAS_HIDDEN = type(sethiddenproperty) == "function" and type(gethiddenproperty) == "function"
+local FPS_Orig, FPS_Detached, FPS_GOrig = {}, {}, {}
+local OrigTech = nil
+
+local KEEP_MAT = {
+    [Enum.Material.Neon] = true,
+    [Enum.Material.Glass] = true,
+    [Enum.Material.ForceField] = true,
+}
+
+local function matFilter(i)
+    if i:IsA("Terrain") then return false end
+    if KEEP_MAT[i.Material] then return false end
+    local c = LocalPlayer.Character
+    return not (c and i:IsDescendantOf(c))
+end
+
+local function accFilter(i)
+    if i.Name ~= "Handle" then return false end
+    local p = i.Parent
+    local c = LocalPlayer.Character
+    return p and p:IsA("Accessory") and not (c and i:IsDescendantOf(c))
+end
+
+local function gset(obj, prop, val)
+    pcall(function()
+        local t = FPS_GOrig[obj]
+        if not t then t = {}; FPS_GOrig[obj] = t end
+        if t[prop] == nil then t[prop] = obj[prop] end
+        obj[prop] = val
+    end)
+end
+
+local function grestore(obj, prop)
+    local t = FPS_GOrig[obj]
+    if t and t[prop] ~= nil then
+        pcall(function() obj[prop] = t[prop] end)
+        t[prop] = nil
+    end
+end
+
+local function saveProp(obj, prop)
+    if not FPS_Orig[obj] then FPS_Orig[obj] = {} end
+    if FPS_Orig[obj][prop] == nil then FPS_Orig[obj][prop] = obj[prop] end
+end
+
+local function restoreProp(obj, prop)
+    if FPS_Orig[obj] and FPS_Orig[obj][prop] ~= nil then
+        pcall(function() obj[prop] = FPS_Orig[obj][prop] end)
+        FPS_Orig[obj][prop] = nil
+    end
+end
+
+local function ApplyFPS(key, on)
+    if key == "Shadows" then
+        if on then
+            gset(Lighting, "GlobalShadows", false)
+            gset(Lighting, "ShadowSoftness", 0)
+        else
+            grestore(Lighting, "GlobalShadows")
+            grestore(Lighting, "ShadowSoftness")
+        end
+        for _, o in ipairs(Workspace:GetDescendants()) do
+            if o:IsA("SpotLight") or o:IsA("PointLight") or o:IsA("SurfaceLight") then
+                if on then saveProp(o, "Shadows"); pcall(function() o.Shadows = false end)
+                else restoreProp(o, "Shadows") end
+            end
+        end
+        
+    elseif key == "Lights" then
+        for _, o in ipairs(Workspace:GetDescendants()) do
+            if o:IsA("SpotLight") or o:IsA("PointLight") or o:IsA("SurfaceLight") then
+                if on then saveProp(o, "Enabled"); pcall(function() o.Enabled = false end)
+                else restoreProp(o, "Enabled") end
+            end
+        end
+        
+    elseif key == "PostFX" then
+        for _, o in ipairs(Lighting:GetDescendants()) do
+            if o:IsA("PostEffect") then
+                if on then saveProp(o, "Enabled"); pcall(function() o.Enabled = false end)
+                else restoreProp(o, "Enabled") end
+            end
+        end
+        
+    elseif key == "Atmosphere" then
+        for _, o in ipairs(Lighting:GetDescendants()) do
+            if o:IsA("Atmosphere") then
+                if on then
+                    saveProp(o, "Density"); saveProp(o, "Haze")
+                    pcall(function() o.Density = 0; o.Haze = 0 end)
+                else
+                    restoreProp(o, "Density"); restoreProp(o, "Haze")
+                end
+            elseif o:IsA("Clouds") then
+                if on then saveProp(o, "Enabled"); pcall(function() o.Enabled = false end)
+                else restoreProp(o, "Enabled") end
+            end
+        end
+        
+    elseif key == "Particles" then
+        for _, o in ipairs(Workspace:GetDescendants()) do
+            if o:IsA("ParticleEmitter") or o:IsA("Fire") or o:IsA("Smoke") or o:IsA("Sparkles") then
+                if on then saveProp(o, "Enabled"); pcall(function() o.Enabled = false end)
+                else restoreProp(o, "Enabled") end
+            end
+        end
+        
+    elseif key == "Beams" then
+        for _, o in ipairs(Workspace:GetDescendants()) do
+            if o:IsA("Beam") or o:IsA("Trail") then
+                if on then saveProp(o, "Enabled"); pcall(function() o.Enabled = false end)
+                else restoreProp(o, "Enabled") end
+            end
+        end
+        
+    elseif key == "Materials" then
+        -- ✅ FIX: restore ถูกต้องเมื่อปิด
+        if on then
+            gset(MaterialService, "Use2022Materials", false)
+        else
+            grestore(MaterialService, "Use2022Materials")
+        end
+        for _, o in ipairs(Workspace:GetDescendants()) do
+            if o:IsA("BasePart") and matFilter(o) then
+                if on then
+                    saveProp(o, "Material"); saveProp(o, "Reflectance")
+                    pcall(function() o.Material = Enum.Material.SmoothPlastic; o.Reflectance = 0 end)
+                else
+                    restoreProp(o, "Material"); restoreProp(o, "Reflectance")
+                end
+            end
+        end
+        
+    elseif key == "Textures" then
+        for _, o in ipairs(Workspace:GetDescendants()) do
+            if o:IsA("Decal") or o:IsA("Texture") then
+                if on then saveProp(o, "Transparency"); pcall(function() o.Transparency = 1 end)
+                else restoreProp(o, "Transparency") end
+            end
+        end
+        
+    elseif key == "PBR" then
+        if on then
+            for _, o in ipairs(Workspace:GetDescendants()) do
+                if o:IsA("SurfaceAppearance") and o.Parent then
+                    FPS_Detached[o] = o.Parent
+                    o.Parent = nil
+                end
+            end
+        else
+            for o, par in pairs(FPS_Detached) do
+                if par and par:IsDescendantOf(game) then
+                    pcall(function() o.Parent = par end)
+                end
+                FPS_Detached[o] = nil
+            end
+        end
+        
+    elseif key == "Accessories" then
+        for _, o in ipairs(Workspace:GetDescendants()) do
+            if o:IsA("BasePart") and accFilter(o) then
+                if on then saveProp(o, "Transparency"); pcall(function() o.Transparency = 1 end)
+                else restoreProp(o, "Transparency") end
+            end
+        end
+        
+    elseif key == "Water" then
+        local T = Workspace:FindFirstChildOfClass("Terrain")
+        if T then
+            for _, p in ipairs({"WaterWaveSize","WaterWaveSpeed","WaterReflectance"}) do
+                if on then gset(T, p, 0) else grestore(T, p) end
+            end
+        end
+        
+    elseif key == "Quality" then
+        local ok, rs = pcall(function() return settings().Rendering end)
+        if ok and rs then
+            if on then gset(rs, "QualityLevel", Enum.QualityLevel.Level01)
+            else grestore(rs, "QualityLevel") end
+        end
+        
+    elseif key == "Compat" and HAS_HIDDEN then
+        -- ✅ FIX: เก็บค่าเดิมจริง ไม่ hardcode
+        if on then
+            if OrigTech == nil then
+                local ok, v = pcall(gethiddenproperty, Lighting, "Technology")
+                if ok then OrigTech = v end
+            end
+            pcall(sethiddenproperty, Lighting, "Technology", Enum.Technology.Compatibility)
+        elseif OrigTech ~= nil then
+            pcall(sethiddenproperty, Lighting, "Technology", OrigTech)
+        end
+    end
+end
+
+local function ApplyAllFPS()
+    for key, val in pairs(Config.BoostFPS) do
+        if key ~= "Enabled" and val then ApplyFPS(key, true) end
+    end
+end
+
+local function RevertAllFPS()
+    for key in pairs(Config.BoostFPS) do
+        if key ~= "Enabled" then ApplyFPS(key, false) end
+    end
+end
+
+--// ============ UI (SAFE CREATION) ============
+local Window = WindUI:CreateWindow({
+    Title       = "Silent Aim + ESP + FPS",
+    Icon        = "crosshair",
+    Folder      = "SilentAim",
+    Size        = UDim2.fromOffset(460, 560),
+    Transparent = true,
+    Theme       = "Dark",
+})
+
+local MainTab = Window:Tab({ Title = "Main", Icon = "target" })
+local VisualTab = Window:Tab({ Title = "Visual", Icon = "eye" })
+local ESPTab = Window:Tab({ Title = "ESP", Icon = "scan" })
+local FPSTab = Window:Tab({ Title = "Boost FPS", Icon = "zap" })
+
+-- Main Tab
+Safe(function() MainTab:Toggle({
+    Title = "Enable Silent Aim", Desc = "เปิด/ปิด Silent Aim",
+    Default = Config.Enabled,
+    Callback = function(v) Config.Enabled = v end,
+}) end)
+
+Safe(function() MainTab:Toggle({
+    Title = "Wall Check", Desc = "ไม่ยิงทะลุกำแพง (ทะลุรถได้)",
+    Default = Config.WallCheck,
+    Callback = function(v) Config.WallCheck = v end,
+}) end)
+
+Safe(function() MainTab:Dropdown({
+    Title = "Target Part", Desc = "เลือกส่วนที่จะเล็ง",
+    Values = {"Head","HumanoidRootPart","Torso","UpperTorso"},
+    Value = Config.TargetPart,
+    Callback = function(v) Config.TargetPart = v end,
+}) end)
+
+Safe(function() MainTab:Slider({
+    Title = "FOV Radius", Desc = "รัศมีตรวจจับ (pixels)", Step = 1,
+    Value = {Min = 50, Max = 1000, Default = Config.FovRadius},
+    Callback = function(v) Config.FovRadius = v; FovCircle.Radius = v end,
+}) end)
+
+-- Visual Tab
+Safe(function() VisualTab:Toggle({
+    Title = "Show FOV Circle", Desc = "แสดงวงกลม FOV",
+    Default = Config.ShowFov,
+    Callback = function(v) Config.ShowFov = v end,
+}) end)
+
+Safe(function() VisualTab:Toggle({
+    Title = "Show Aim Line", Desc = "เส้นแดงไป target",
+    Default = Config.ShowAimLine,
+    Callback = function(v) Config.ShowAimLine = v end,
+}) end)
+
+AddColorPicker(VisualTab, {
+    Title = "FOV Color", Default = Config.FovColor,
+    Callback = function(c) Config.FovColor = c; FovCircle.Color = c end,
+})
+
+AddColorPicker(VisualTab, {
+    Title = "Aim Line Color", Default = Config.LineColor,
+    Callback = function(c) Config.LineColor = c; AimLine.Color = c end,
+})
+
+-- ESP Tab
+Safe(function() ESPTab:Toggle({
+    Title = "Enable ESP", Desc = "เปิด/ปิด ESP ทั้งหมด",
+    Default = Config.ESP.Enabled,
+    Callback = function(v) Config.ESP.Enabled = v end,
+}) end)
+
+Safe(function() ESPTab:Toggle({
+    Title = "Show Box", Default = Config.ESP.ShowBox,
+    Callback = function(v) Config.ESP.ShowBox = v end,
+}) end)
+
+Safe(function() ESPTab:Toggle({
+    Title = "Show Name", Default = Config.ESP.ShowName,
+    Callback = function(v) Config.ESP.ShowName = v end,
+}) end)
+
+Safe(function() ESPTab:Toggle({
+    Title = "Show Health Bar", Default = Config.ESP.ShowHealth,
+    Callback = function(v) Config.ESP.ShowHealth = v end,
+}) end)
+
+Safe(function() ESPTab:Toggle({
+    Title = "Show Distance", Default = Config.ESP.ShowDistance,
+    Callback = function(v) Config.ESP.ShowDistance = v end,
+}) end)
+
+Safe(function() ESPTab:Slider({
+    Title = "Max Distance", Desc = "0 = ทั้งแมพ (ไม่จำกัด)", Step = 10,
+    Value = {Min = 0, Max = 5000, Default = Config.ESP.MaxDistance},
+    Callback = function(v) Config.ESP.MaxDistance = v end,
+}) end)
+
+Safe(function() ESPTab:Slider({
+    Title = "Text Size", Step = 1,
+    Value = {Min = 8, Max = 32, Default = Config.ESP.TextSize},
+    Callback = function(v)
+        Config.ESP.TextSize = v
+        for _, e in pairs(ESPs) do
+            if e then e.Name.Size = v; e.Distance.Size = math.max(8, v-4) end
+        end
+    end,
+}) end)
+
+Safe(function() ESPTab:Slider({
+    Title = "Box Thickness", Step = 1,
+    Value = {Min = 1, Max = 5, Default = Config.ESP.BoxThickness},
+    Callback = function(v)
+        Config.ESP.BoxThickness = v
+        for _, e in pairs(ESPs) do
+            if e then for _, l in ipairs(e.Box) do l.Thickness = v end end
+        end
+    end,
+}) end)
+
+AddColorPicker(ESPTab, {
+    Title = "Box Color", Default = Config.ESP.BoxColor,
+    Callback = function(c)
+        Config.ESP.BoxColor = c
+        for _, e in pairs(ESPs) do
+            if e then for _, l in ipairs(e.Box) do l.Color = c end end
+        end
+    end,
+})
+
+AddColorPicker(ESPTab, {
+    Title = "Name Color", Default = Config.ESP.NameColor,
+    Callback = function(c)
+        Config.ESP.NameColor = c
+        for _, e in pairs(ESPs) do if e then e.Name.Color = c end end
+    end,
+})
+
+AddColorPicker(ESPTab, {
+    Title = "Health Color", Default = Config.ESP.HealthColor,
+    Callback = function(c)
+        Config.ESP.HealthColor = c
+        for _, e in pairs(ESPs) do if e then e.HealthBar.Color = c end end
+    end,
+})
+
+AddColorPicker(ESPTab, {
+    Title = "Distance Color", Default = Config.ESP.DistanceColor,
+    Callback = function(c)
+        Config.ESP.DistanceColor = c
+        for _, e in pairs(ESPs) do if e then e.Distance.Color = c end end
+    end,
+})
+
+-- Boost FPS Tab
+Safe(function() FPSTab:Toggle({
+    Title = "Enable Boost FPS", Desc = "เปิด/ปิดระบบเพิ่ม FPS",
+    Default = Config.BoostFPS.Enabled,
+    Callback = function(v)
+        Config.BoostFPS.Enabled = v
+        if v then ApplyAllFPS() else RevertAllFPS() end
+    end,
+}) end)
+
+local fpsFeatures = {
+    {"Shadows",     "ปิดเงา",            "เงาทุกชนิด"},
+    {"PostFX",      "ปิดเอฟเฟกต์จอ",     "Bloom/Blur/DOF/SunRays"},
+    {"Atmosphere",  "ปิดหมอก/เมฆ",       "Atmosphere & Clouds"},
+    {"Particles",   "ปิดพาร์ติเคิล",     "ควัน ไฟ ประกาย"},
+    {"Beams",       "ปิด Beam/Trail",    "เส้นเอฟเฟกต์"},
+    {"Lights",      "ปิดไฟ",             "ไฟรถ/ไฟถนน"},
+    {"Materials",   "วัสดุเรียบ",        "SmoothPlastic"},
+    {"Textures",    "ซ่อน Texture",      "ลายบนพื้นผิว"},
+    {"PBR",         "ปิด PBR",           "SurfaceAppearance"},
+    {"Accessories", "ซ่อนของตกแต่ง",     "หมวก/เครื่องประดับคนอื่น"},
+    {"Water",       "น้ำเรียบ",          "ไม่มีคลื่น/สะท้อน"},
+    {"Quality",     "กราฟิกต่ำสุด",      "Quality Level 1"},
+}
+
+for _, f in ipairs(fpsFeatures) do
+    local key, title, desc = f[1], f[2], f[3]
+    Safe(function() FPSTab:Toggle({
+        Title = title, Desc = desc,
+        Default = Config.BoostFPS[key],
+        Callback = function(v)
+            Config.BoostFPS[key] = v
+            if Config.BoostFPS.Enabled then ApplyFPS(key, v) end
+        end,
+    }) end)
+end
+
+if HAS_HIDDEN then
+    Safe(function() FPSTab:Toggle({
+        Title = "Compatibility Lighting", Desc = "เบาสุด แต่ภาพเปลี่ยนมาก",
+        Default = Config.BoostFPS.Compat,
+        Callback = function(v)
+            Config.BoostFPS.Compat = v
+            if Config.BoostFPS.Enabled then ApplyFPS("Compat", v) end
+        end,
+    }) end)
+end
+
+Safe(function() FPSTab:Button({
+    Title = "↺ คืนค่ากราฟิกเดิม",
+    Callback = function()
+        for key in pairs(Config.BoostFPS) do
+            if key ~= "Enabled" then
+                Config.BoostFPS[key] = false
+                ApplyFPS(key, false)
+            end
+        end
+        Config.BoostFPS.Enabled = false
+        print("[BoostFPS] Restored all ✓")
+    end,
+}) end)
+
+--// ============ HOTKEYS ============
+UserInputService.InputBegan:Connect(function(input, processed)
+    if processed then return end
+    if input.KeyCode == Config.ToggleKey then
+        Config.Enabled = not Config.Enabled
+        print("[SilentAim] " .. (Config.Enabled and "ON" or "OFF"))
+    elseif input.KeyCode == Enum.KeyCode.H then
+        Config.ShowFov = not Config.ShowFov
+    elseif input.KeyCode == Enum.KeyCode.E then
+        Config.ESP.Enabled = not Config.ESP.Enabled
+        print("[ESP] " .. (Config.ESP.Enabled and "ON" or "OFF"))
+    elseif input.KeyCode == Enum.KeyCode.F then
+        Config.BoostFPS.Enabled = not Config.BoostFPS.Enabled
+        if Config.BoostFPS.Enabled then ApplyAllFPS() else RevertAllFPS() end
+        print("[BoostFPS] " .. (Config.BoostFPS.Enabled and "ON" or "OFF"))
+    end
+end)
+
+print("========================================")
+print("[✓] Loaded: Silent Aim + ESP + Boost FPS")
+print("[✓] Tabs: Main | Visual | ESP | Boost FPS")
+print("[Keys] CapsLock=Aim | H=FOV | E=ESP | F=FPS")
+print("========================================")
