@@ -1256,7 +1256,7 @@ do
         },
     }
 
-    str = tbl5.Language == "TH" and "TH" or "EN"
+    str = "TH"
 
     fn = function(arg, ...)
         local v4 = tbl7[str][arg]
